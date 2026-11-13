@@ -123,7 +123,7 @@ class FormTests(Base):
     def test_another_rows_id_is_refused(self):
         """14.3: moving a row onto another row's ID keeps the form open."""
         dlg = tx_panel.AddIdDialog(None, {x.key for x in self.mw._tx_entries()}, self.a)
-        dlg.ed_id.setText("200")
+        dlg.ed_id.setText("0x200")
         dlg.accept()
         self.assertIsNone(dlg.result_values)
         self.assertIn("already", dlg.lbl_error.text())
@@ -149,7 +149,7 @@ class SameFrameTests(Base):
         self.assertFalse(self.mw._dirty)
 
     def test_cancel_changes_nothing(self):
-        self.assertIs(self.edit(self.a, ok=False, name="X", id="300"), self.a)
+        self.assertIs(self.edit(self.a, ok=False, name="X", id="0x300"), self.a)
         self.assertEqual(self.a.name, "ID_100")
         self.assertFalse(self.mw._dirty)
 
@@ -182,7 +182,7 @@ class NewFrameTests(Base):
         """14.3: no delete + re-add: same row, payload, enable, script link."""
         self.mw._set_script_link(self.a, "C:/scripts/x.py")
         self.mw.tx_model.set_error(self.a, "old error")
-        new = self.edit(self.a, id="123")
+        new = self.edit(self.a, id="0x123")
         self.assertIsNot(new, self.a)
         self.assertEqual(self.mw.tx_model.row_of(new), 0)
         self.assertIsNone(self.mw._find_entry(0x100, False))
@@ -196,14 +196,14 @@ class NewFrameTests(Base):
         self.assertTrue(self.mw._dirty)
 
     def test_given_name_is_kept_on_a_new_id(self):
-        self.assertEqual(self.edit(self.b, id="201").name, "MSG_B")
+        self.assertEqual(self.edit(self.b, id="0x201").name, "MSG_B")
 
     def test_new_id_during_tx(self):
         """14.3: the old ID stops, the new one starts, other rows keep their job."""
         self.mw.start_stop_transmission()
         job_b = self.mw.tx_scheduler.job(self.b)
         h.fire_tx(self.mw)
-        new = self.edit(self.a, id="18FF0001", ext=True)
+        new = self.edit(self.a, id="0x18FF0001", ext=True)
         self.assertIs(self.mw.tx_scheduler.job(self.b), job_b)
         self.assertIsNone(self.mw.tx_scheduler.job(self.a))
         self.assertIsNotNone(self.mw.tx_scheduler.job(new))
@@ -215,7 +215,7 @@ class NewFrameTests(Base):
     def test_disabled_row_stays_disabled(self):
         h.tx_check(self.mw, self.a, False)
         self.mw.start_stop_transmission()
-        new = self.edit(self.a, id="123")
+        new = self.edit(self.a, id="0x123")
         self.assertFalse(new.enabled)
         self.assertIsNone(self.mw.tx_scheduler.job(new))
 
@@ -251,7 +251,7 @@ class NewFrameTests(Base):
         self.mw._set_script_link(self.a, "saw.py")
         self.mw.start_stop_transmission()
         h.fire_tx(self.mw, 3)
-        self.edit(self.a, id="123")
+        self.edit(self.a, id="0x123")
         h.fire_tx(self.mw, 2)
         self.assertEqual([d[-1] for d in self.sent(0x100)], [1, 2, 3])
         self.assertEqual([d[-1] for d in self.sent(0x123)], [1, 2])

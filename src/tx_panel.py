@@ -64,7 +64,7 @@ from src.dbc_loader import (
     encode_signal,
 )
 from src.exceptions_logger import log_exception
-from src.utils import format_can_id, resource_path
+from src.utils import EXT_DEC_PREFIX, format_can_id, parse_can_id, resource_path
 from src.trace_log import TRACE_FORMATS
 from src.trace_replay import MAX_GAP_S, TraceReplayer, load_trace
 from src.tx_scheduler import TxScheduler
@@ -224,15 +224,22 @@ class AddIdDialog(QDialog):
 
     With `entry` it is that row's Edit Properties form (TODO 14.3): filled in
     with the row, and the row's own ID does not count as taken.
+
+    The ID is typed as 0x + hex digits (hexadecimal) or digits only (decimal);
+    e-291 = the decimal view's extended 291, which ticks the 29-bit box.
+    `id_format` (the tables' View setting) only decides how a filled-in ID and
+    the messages show IDs (TODO 14.4).
     """
 
-    def __init__(self, parent=None, existing_keys=(), entry=None):
+    def __init__(self, parent=None, existing_keys=(), entry=None, id_format="hex"):
         super().__init__(parent)
         self.entry = entry
+        self.id_format = id_format
         self.setWindowTitle(
             "Add Manual ID"
             if entry is None
-            else f"Edit Properties - {entry.id_text} {entry.name}"
+            else f"Edit Properties - {self._id(entry.frame_id, entry.is_ext)} "
+            f"{entry.name}"
         )
         self.existing_keys = set(existing_keys)
         if entry is not None:
@@ -240,7 +247,14 @@ class AddIdDialog(QDialog):
         self.result_values = None
 
         self.ed_id = QLineEdit()
-        self.ed_id.setPlaceholderText("hex, e.g. 123 or 18FF0001")
+        self.ed_id.setPlaceholderText("decimal (291) or hex with 0x (0x123)")
+        self.ed_id.setToolTip(
+            "0x + hex digits = hexadecimal (0x123); digits only = decimal (291).\n"
+            "e-291 = extended ID 291, as the decimal view shows it."
+        )
+        # The typed ID in both bases: 123 is decimal now, not 0x123 (TODO 14.4)
+        self.lbl_id_value = QLabel()
+        self.lbl_id_value.setStyleSheet("color: gray;")
         self.cb_ext = QCheckBox("29-bit extended ID")
         self.cb_fd = QCheckBox("CAN FD frame")
         self.cb_rtr = QCheckBox("Remote frame (RTR)")
@@ -258,6 +272,7 @@ class AddIdDialog(QDialog):
 
         form = QFormLayout(self)
         form.addRow("ID:", self.ed_id)
+        form.addRow("", self.lbl_id_value)
         form.addRow("", self.cb_ext)
         form.addRow("", self.cb_fd)
         form.addRow("", self.cb_rtr)
@@ -277,8 +292,10 @@ class AddIdDialog(QDialog):
         self.cb_fd.toggled.connect(lambda on: on and self.cb_rtr.setChecked(False))
         self.cb_rtr.toggled.connect(lambda on: on and self.cb_fd.setChecked(False))
         self._fill_dlc(False)
+        self.ed_id.textChanged.connect(self._id_changed)
+        self.cb_ext.toggled.connect(self._show_id_value)
         if entry is not None:
-            self.ed_id.setText(entry.id_text)
+            self.ed_id.setText(self._id(entry.frame_id, entry.is_ext))
             self.cb_ext.setChecked(entry.is_ext)
             self.cb_fd.setChecked(entry.is_fd)  # refills the DLC choices
             self.cb_rtr.setChecked(entry.is_rtr)
@@ -295,24 +312,61 @@ class AddIdDialog(QDialog):
             max(0, self.cb_dlc.findData(valid_dlc(current, is_fd)))
         )
 
+    def _id(self, frame_id, is_ext):
+        """An ID as the tables show it (View -> CAN ID format)."""
+        return format_can_id(frame_id, is_ext, self.id_format)
+
+    def _typed_id(self):
+        """(frame_id, e- marker typed) from the ID field; ValueError if no ID."""
+        text = self.ed_id.text().strip()
+        marked = text.lower().startswith(EXT_DEC_PREFIX)
+        if marked:
+            text = text[len(EXT_DEC_PREFIX) :]
+            if text.lower().startswith("0x"):  # e- belongs to the decimal view
+                raise ValueError(text)
+        return parse_can_id(text), marked
+
+    def _id_changed(self, text):
+        # e-291 is how the decimal view shows an extended ID: tick the box
+        if text.strip().lower().startswith(EXT_DEC_PREFIX):
+            self.cb_ext.setChecked(True)
+        self._show_id_value()
+
+    def _show_id_value(self, *_):
+        """The typed ID in both bases under the field, e.g. "= 0x7B = 123"."""
+        if not self.ed_id.text().strip():
+            self.lbl_id_value.clear()
+            return
+        try:
+            frame_id, _ = self._typed_id()
+        except ValueError:
+            self.lbl_id_value.setText("not an ID: decimal (291) or 0x + hex (0x123)")
+            return
+        self.lbl_id_value.setText(f"= 0x{frame_id:X} = {frame_id}")
+
     def parse(self):
         """(values, None) when the form is valid, else (None, error text)."""
-        text = self.ed_id.text().strip()
-        if text.lower().startswith("0x"):
-            text = text[2:]
         try:
-            frame_id = int(text, 16)
+            frame_id, marked = self._typed_id()
         except ValueError:
-            return None, "The ID must be a hexadecimal number."
+            return None, (
+                "The ID must be decimal (e.g. 291) or hexadecimal with 0x "
+                "(e.g. 0x123)."
+            )
         is_ext = self.cb_ext.isChecked()
+        if marked and not is_ext:
+            return None, (
+                f"{EXT_DEC_PREFIX} marks an extended ID: tick 29-bit extended ID "
+                f"or remove {EXT_DEC_PREFIX}."
+            )
         limit = CAN_MAX_EXT_ID if is_ext else CAN_MAX_STD_ID
         if not 0 <= frame_id <= limit:
             kind = "extended" if is_ext else "standard"
-            return None, f"A {kind} ID must be in 0x0 - 0x{limit:X}."
+            return None, f"A {kind} ID must be in 0 - {limit} (0x0 - 0x{limit:X})."
         if (frame_id, is_ext) in self.existing_keys:
             return (
                 None,
-                f"{format_can_id(frame_id, is_ext)} is already in the TX table.",
+                f"{self._id(frame_id, is_ext)} is already in the TX table.",
             )
         name = self.ed_name.text().strip()
         # The automatic name follows a new ID, as if the row were added again
@@ -510,7 +564,7 @@ class TxPanelMixin:
         for col, width in (
             (TX_COL_0_del, 40),
             (TX_COL_1_enable, 30),
-            (TX_COL_2_id, 90),
+            (TX_COL_2_id, 100),  # fits the decimal view's e-536870911 (TODO 14.4)
             (TX_COL_3_fd, 30),
             (TX_COL_4_name, 100),
             (TX_COL_5_period, 80),
@@ -726,7 +780,7 @@ class TxPanelMixin:
         link and as much of its payload as the new DLC holds (zero-padded).
         """
         others = {e.key for e in self._tx_entries() if e is not entry}
-        dlg = AddIdDialog(self, others, entry=entry)
+        dlg = AddIdDialog(self, others, entry=entry, id_format=self.id_format)
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.result_values is None:
             return
         values = dlg.result_values
@@ -885,7 +939,9 @@ class TxPanelMixin:
         return self.tx_model.find(frame_id, is_ext)
 
     def add_manual_id(self):
-        dlg = AddIdDialog(self, {e.key for e in self._tx_entries()})
+        dlg = AddIdDialog(
+            self, {e.key for e in self._tx_entries()}, id_format=self.id_format
+        )
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.result_values is None:
             return
         self._add_tx_row(**dlg.result_values)

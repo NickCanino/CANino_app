@@ -98,7 +98,7 @@ class ToggleTests(Base):
         t100 = self.timer(0x100)
 
         def fake_exec(dlg):
-            dlg.ed_id.setText("400")
+            dlg.ed_id.setText("0x400")
             dlg.accept()
             return dlg.result()
 

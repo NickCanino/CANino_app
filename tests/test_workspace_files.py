@@ -129,7 +129,7 @@ class LoadReplacesTests(Base):
         self.load(self.write("d.json", {"signals": [row(0x100)]}))
 
         def fake_exec(dlg):
-            dlg.ed_id.setText("101")
+            dlg.ed_id.setText("0x101")
             dlg.accept()
             return dlg.result()
 

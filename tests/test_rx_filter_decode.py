@@ -35,14 +35,19 @@ def make_dbc(name="f.dbc"):
 
 
 class ParseIdMaskTests(unittest.TestCase):
-    def test_parses_hex_with_and_without_prefix(self):
-        self.assertEqual(parse_id_mask("100/700"), (0x100, 0x700))
+    def test_parses_hex_with_prefix_and_decimal_without(self):
+        """14.4: the Add ID rule - 0x = hex, digits only = decimal."""
+        self.assertEqual(parse_id_mask("0x100/0x700"), (0x100, 0x700))
         self.assertEqual(parse_id_mask("0x18DAF1/0x1FFFFF"), (0x18DAF1, 0x1FFFFF))
+        self.assertEqual(parse_id_mask("100/700"), (100, 700))  # decimal now
+        self.assertEqual(parse_id_mask(" 256 / 0x700 "), (256, 0x700))
 
     def test_rejects_non_mask_text(self):
         self.assertIsNone(parse_id_mask("ESP"))
         self.assertIsNone(parse_id_mask("0x100"))
         self.assertIsNone(parse_id_mask(""))
+        self.assertIsNone(parse_id_mask("1A/7FF"))  # hex needs 0x
+        self.assertIsNone(parse_id_mask("1/2/3"))
 
 
 class FilterTests(unittest.TestCase):
@@ -80,9 +85,9 @@ class FilterTests(unittest.TestCase):
 
     def test_id_mask_filter(self):
         self.seed()
-        self.rx.filter_edit.setText("120/7FF")  # exact match on 0x120 only
+        self.rx.filter_edit.setText("0x120/0x7FF")  # exact match on 0x120 only
         self.assertEqual(self.view_ids(), ["0x120"])
-        self.rx.filter_edit.setText("100/700")  # the 0x1__ class
+        self.rx.filter_edit.setText("0x100/0x700")  # the 0x1__ class
         self.assertEqual(set(self.view_ids()), {"0x100", "0x120", "0x18DAF110"})
 
     def test_filter_does_not_touch_capture(self):

@@ -238,11 +238,11 @@ class AddIdFormTests(Base):
     def test_id_range_depends_on_format(self):
         """2.3: 0x800 is not a standard ID, it is a valid extended one."""
         dlg = self.dialog()
-        dlg.ed_id.setText("800")
+        dlg.ed_id.setText("0x800")
         self.assertIsNotNone(dlg.parse()[1])
         dlg.cb_ext.setChecked(True)
         self.assertIsNone(dlg.parse()[1])
-        dlg.ed_id.setText("20000000")
+        dlg.ed_id.setText("0x20000000")
         self.assertIsNotNone(dlg.parse()[1])
         dlg.ed_id.setText("zz")
         self.assertIsNotNone(dlg.parse()[1])
@@ -272,7 +272,7 @@ class AddIdFormTests(Base):
         """2.1 + 2.3: Add ID goes through the form and adds one complete row."""
 
         def fake_exec(dlg):
-            dlg.ed_id.setText("18FF0001")
+            dlg.ed_id.setText("0x18FF0001")
             dlg.cb_ext.setChecked(True)
             dlg.cb_fd.setChecked(True)
             dlg.cb_dlc.setCurrentIndex(dlg.cb_dlc.findData(16))
