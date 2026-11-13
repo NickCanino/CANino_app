@@ -15,7 +15,7 @@ from PySide6.QtCore import QPointF  # noqa: E402
 
 import src.can_interface as ci  # noqa: E402
 import src.gui as gui  # noqa: E402
-from src.signal_plot_class import SignalPlotWindow  # noqa: E402
+from src.signal_plot_class import SOURCE_TX, SignalPlotWindow  # noqa: E402
 from src.tx_panel import split_script_result  # noqa: E402
 from test_signal_plot import frame, make_dbc, plot_signal  # noqa: E402
 
@@ -153,10 +153,17 @@ class ScriptLabelTests(unittest.TestCase):
     def test_label_reaches_the_plot_feed(self):
         entry = self.row(script_path=self.path)
         got = []
-        self.mw._feed_plots = got.extend
+        sources = []
+
+        def feed(samples, source):
+            got.extend(samples)
+            sources.append(source)
+
+        self.mw._feed_plots = feed
         self.send(entry, 3)
         self.mw._tx_refresh()
         self.assertEqual([s[4] for s in got], [None, None, "spike"])
+        self.assertEqual(sources, [SOURCE_TX])  # its own line (TODO 7.15)
 
 
 def tx(i, label, fid=0x100, value=50):
@@ -182,7 +189,7 @@ class IntervalTests(unittest.TestCase):
 
     def test_runs_become_intervals(self):
         labels = [None, "spike", "spike", None, "drift", None, "x", "y", "y"]
-        self.w.feed_samples([tx(i, lab) for i, lab in enumerate(labels)])
+        self.w.feed_samples([tx(i, lab) for i, lab in enumerate(labels)], SOURCE_TX)
         self.assertEqual(
             self.spans(),
             [
@@ -194,32 +201,32 @@ class IntervalTests(unittest.TestCase):
         )
 
     def test_open_interval_extends_across_batches(self):
-        self.w.feed_samples([tx(0, "spike"), tx(1, "spike")])
-        self.w.feed_samples([tx(2, "spike")])
+        self.w.feed_samples([tx(0, "spike"), tx(1, "spike")], SOURCE_TX)
+        self.w.feed_samples([tx(2, "spike")], SOURCE_TX)
         self.assertEqual(self.spans(), [(0.0, 0.2, "spike", True)])
-        self.w.feed_samples([tx(3, None)])
+        self.w.feed_samples([tx(3, None)], SOURCE_TX)
         self.assertEqual(self.spans(), [(0.0, 0.2, "spike", False)])
 
     def test_rx_samples_leave_intervals_alone(self):
-        self.w.feed_samples([tx(0, "spike")])
+        self.w.feed_samples([tx(0, "spike")], SOURCE_TX)
         self.w.feed_samples([(0x100, False, frame(1), 10.1)])  # RX: no label field
         self.assertEqual(self.spans(), [(0.0, 0.0, "spike", True)])
 
     def test_unplotted_frames_make_no_interval(self):
-        self.w.feed_samples([tx(0, "spike", fid=0x120)])
+        self.w.feed_samples([tx(0, "spike", fid=0x120)], SOURCE_TX)
         self.assertEqual(self.w.anomalies, {})
 
     def test_intervals_leave_with_the_window(self):
         self.w.sp_window.setValue(5)
-        self.w.feed_samples([tx(0, "old"), tx(1, None), tx(30, "new")])
-        self.w.feed_samples([tx(100, None)])  # t = 10 s: window 5..10
+        self.w.feed_samples([tx(0, "old"), tx(1, None), tx(30, "new")], SOURCE_TX)
+        self.w.feed_samples([tx(100, None)], SOURCE_TX)  # t = 10 s: window 5..10
         self.assertEqual(self.spans(), [])
-        self.w.feed_samples([tx(101, "now")])
+        self.w.feed_samples([tx(101, "now")], SOURCE_TX)
         self.assertEqual([b[2] for b in self.w.anomaly_bands()], ["now"])
 
     def test_remove_and_clear_drop_intervals(self):
         plot_signal(self.w, "MSG_B", "SIG_Y")  # 0x120
-        self.w.feed_samples([tx(0, "a"), tx(1, "b", fid=0x120)])
+        self.w.feed_samples([tx(0, "a"), tx(1, "b", fid=0x120)], SOURCE_TX)
         self.assertEqual(
             sorted(b[2] for b in self.w.anomaly_bands()), ["a @ 0x100", "b @ 0x120"]
         )  # two frames plotted: the text names the frame
@@ -235,7 +242,7 @@ class IntervalTests(unittest.TestCase):
         self.w.resize(900, 450)
         self.w.show()
         samples = [tx(i, "spike" if 40 <= i < 60 else None) for i in range(100)]
-        self.w.feed_samples(samples)  # constant value: the curve is mid-height
+        self.w.feed_samples(samples, SOURCE_TX)  # constant: the curve is mid-height
         h.app.processEvents()
         view = self.w.view
         chart = self.w.chart
@@ -243,7 +250,7 @@ class IntervalTests(unittest.TestCase):
         image = view.grab().toImage()
 
         def pixel(t):
-            x = chart.mapToPosition(QPointF(t, 0), self.w.plots[0].series).x()
+            x = chart.mapToPosition(QPointF(t, 0), self.w.lines[0].series).x()
             scene = QPointF(chart.mapToScene(QPointF(x, 0)).x(), area.bottom() - 10)
             return image.pixelColor(view.mapFromScene(scene))
 
@@ -281,7 +288,9 @@ class PlotIntervalGuiTests(unittest.TestCase):
         self.mw._tx_refresh()
         intervals = self.w.anomalies[entry.key]
         self.assertEqual([(a.label, a.open) for a in intervals], [("spike", False)])
-        self.assertEqual(self.w.plots[0].ys, [2.0, 4.0, 6.0, 8.0, 10.0])
+        self.assertEqual(
+            self.w.plotted[0].lines[SOURCE_TX].ys, [2.0, 4.0, 6.0, 8.0, 10.0]
+        )
 
 
 if __name__ == "__main__":
