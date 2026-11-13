@@ -33,6 +33,17 @@ Changed
 - **Signal Plot grid**: a thin dashed line every second between the 5 s
   labels (every 2, 5, … s when 1 s lines would crowd a long window); the
   horizontal Y grid lines use the same dashed style.
+- **Signal Plot: one line per source.** Transmitted and received frames of a
+  signal are separate lines, `· TX` (thick) and `· RX` (thin, lighter), in
+  the signal's colour. An ID both sent and received used to be one line
+  jumping between the two (their clocks differ by tens of ms), drawn as a
+  solid band. Clicking a legend entry hides or shows a line; Y fits the
+  visible ones.
+
+Fixed
+- **Signal Plot**: frames of one source stamped just before the first plotted
+  frame of the other (up to ~100 ms at the start) were dropped; the axis now
+  starts at the earliest one.
 
 ## 1.7.2 — Signal Plot: every value, anomaly intervals
 
