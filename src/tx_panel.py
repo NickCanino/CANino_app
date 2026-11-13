@@ -64,6 +64,7 @@ from src.dbc_loader import (
     encode_signal,
 )
 from src.exceptions_logger import log_exception
+from src.signal_plot_class import SOURCE_TX
 from src.utils import EXT_DEC_PREFIX, format_can_id, parse_can_id, resource_path
 from src.trace_log import TRACE_FORMATS
 from src.trace_replay import MAX_GAP_S, TraceReplayer, load_trace
@@ -1335,7 +1336,7 @@ class TxPanelMixin:
         queue = self._tx_samples
         if queue:
             # Only what is queued now: the TX thread keeps appending meanwhile
-            self._feed_plots([queue.popleft() for _ in range(len(queue))])
+            self._feed_plots([queue.popleft() for _ in range(len(queue))], SOURCE_TX)
 
     def _row_failed(self, entry, e):
         """Frame not sent: show it on the row, log each distinct error once (TODO 3.3)."""

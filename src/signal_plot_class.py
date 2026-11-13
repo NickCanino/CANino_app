@@ -44,6 +44,13 @@ with a line at the onset and the label at the top.
 
 The Clear button (TODO 7.14) empties the traces and restarts the time axis at
 the next sample; the plotted signals stay selected.
+
+One line per source (TODO 7.15): a frame ID can be both transmitted by CANino
+and received from another node. Its TX and RX samples are separate lines in
+the signal's colour, TX thick and RX thin and lighter, each created at its
+source's first sample; one line through both zig-zagged between the two sources (their
+clocks differ by tens of ms) and filled the plot as a solid band. Clicking a
+legend entry hides or shows that line.
 """
 
 import math
@@ -56,11 +63,12 @@ from PySide6.QtCharts import (
     QCategoryAxis,
     QChart,
     QChartView,
+    QLegend,
     QLineSeries,
     QValueAxis,
 )
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QIcon, QPainter, QPen
+from PySide6.QtGui import QBrush, QColor, QFontMetrics, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -97,6 +105,22 @@ MINOR_STEPS_S = (1, 2, 5, 10, 30, 60, 120)
 MINOR_MIN_PX = 20
 MINOR_GRID_COLOR = QColor(134, 135, 140, 110)  # the dark theme's grid, dimmed
 MINOR_GRID_DASH = [3, 4]  # dash, gap (in pen widths)
+
+# Where a sample comes from (TODO 7.15): each source is its own line
+SOURCE_TX = "TX"  # sent by CANino: TX table, Send Now, replay
+SOURCE_RX = "RX"  # received from another node (never our own echoes)
+# The dark theme's series colours, in its order: a signal's lines share one
+SERIES_COLORS = tuple(
+    QColor(c) for c in ("#38ad6b", "#3c84a7", "#eb8817", "#7b7f8c", "#bf593e")
+)
+# TX line: the signal's colour; RX line: thinner, in a lighter tint. Not a
+# dashed RX pen: Qt strokes every dash, so a noisy or densely decimated line
+# (a vertical stroke per pixel column) took ~1 s per redraw at 2,000 points
+# against ~12 ms solid (offscreen, 1600 x 800); a smooth one stays cheap.
+LINE_WIDTH = 2.0
+RX_LINE_WIDTH = 1.0
+RX_LIGHTER = 140  # QColor.lighter() factor (%)
+HIDDEN_ALPHA = 0.35  # legend text of a hidden line
 
 
 def minor_grid_pen():
@@ -229,39 +253,43 @@ class AnomalyChartView(QChartView):
         painter.restore()
 
 
-class PlotSeries:
-    """One plotted signal: its QLineSeries and the (frame_id, is_ext) it reads.
+class PlottedSignal:
+    """One signal the user added: the (frame_id, is_ext) it reads, its colour,
+    and its lines by source (TODO 7.15), each made at its first sample."""
 
-    `xs`/`ys` hold every sample in the window (raw, up to MAX_SAMPLES); the
-    series holds the points of `buckets`, `count` of them, so trimming and the
-    Y range never read the points back from Qt.
-    """
+    __slots__ = ("frame_id", "is_ext", "signal", "label", "color", "lines")
 
-    __slots__ = (
-        "series",
-        "frame_id",
-        "is_ext",
-        "signal",
-        "label",
-        "xs",
-        "ys",
-        "buckets",
-        "count",
-    )
-
-    def __init__(self, series, frame_id, is_ext, signal, label):
-        self.series = series
+    def __init__(self, frame_id, is_ext, signal, label, color):
         self.frame_id = frame_id
         self.is_ext = is_ext
         self.signal = signal
         self.label = label
+        self.color = color
+        self.lines = {}  # SOURCE_TX / SOURCE_RX -> PlotSeries
+
+    def key(self):
+        return (self.frame_id, self.is_ext)
+
+
+class PlotSeries:
+    """One drawn line: the samples of a plotted signal from one source.
+
+    `xs`/`ys` hold every sample in the window (raw, up to MAX_SAMPLES); the
+    series holds the points of `buckets`, `count` of them, so trimming and the
+    Y range never read the points back from Qt. One source's samples come in
+    time order, which the slots and the trim rely on.
+    """
+
+    __slots__ = ("series", "owner", "source", "xs", "ys", "buckets", "count")
+
+    def __init__(self, series, owner, source):
+        self.series = series
+        self.owner = owner  # the PlottedSignal
+        self.source = source
         self.xs = []
         self.ys = []
         self.buckets = []
         self.count = 0
-
-    def key(self):
-        return (self.frame_id, self.is_ext)
 
 
 class SignalPlotWindow(QWidget):
@@ -277,7 +305,8 @@ class SignalPlotWindow(QWidget):
         self.setMinimumSize(700, 450)
 
         self.dbc = dbc_loader
-        self.plots = []  # list[PlotSeries]
+        self.plotted = []  # list[PlottedSignal], in the order added
+        self.lines = []  # list[PlotSeries] of every plotted signal, as made
         self._t0 = None  # frame time of the first fed sample: X = 0
         self._ticks = None  # (step, tick times) now on the X axis
         self._minor_step = None  # s between the dashed sub-grid lines, or None
@@ -340,7 +369,10 @@ class SignalPlotWindow(QWidget):
         # --- chart ---
         self.chart = QChart()
         self.chart.setTheme(QChart.ChartTheme.ChartThemeDark)
-        self.chart.legend().setVisible(True)
+        legend = self.chart.legend()
+        legend.setVisible(True)
+        # A short stroke in the line's pen: thick TX, thin and lighter RX
+        legend.setMarkerShape(QLegend.MarkerShape.MarkerShapeFromSeries)
         # A category axis = labels at chosen values: the clock ticks
         self.axis_x = QCategoryAxis()
         self.axis_x.setLabelsPosition(
@@ -403,25 +435,71 @@ class SignalPlotWindow(QWidget):
         if sig is None:
             return
         label = f"{sig.name} @ {format_can_id(msg.frame_id, msg.is_extended_frame)}"
-        if any(p.label == label for p in self.plots):
+        if any(p.label == label for p in self.plotted):
             return  # already plotted
-        series = QLineSeries()
-        series.setName(label)
-        self.chart.addSeries(series)
-        series.attachAxis(self.axis_x)
-        series.attachAxis(self.axis_y)
-        plot = PlotSeries(series, msg.frame_id, bool(msg.is_extended_frame), sig, label)
-        self.plots.append(plot)
+        plotted = PlottedSignal(
+            msg.frame_id, bool(msg.is_extended_frame), sig, label, self._next_color()
+        )
+        self.plotted.append(plotted)
         self.cb_active.addItem(label)
         self.keys_changed.emit()
 
+    def _next_color(self):
+        """The first theme colour no plotted signal uses (they repeat past 5)."""
+        used = {p.color.rgb() for p in self.plotted}
+        free = [c for c in SERIES_COLORS if c.rgb() not in used]
+        return (
+            free[0] if free else SERIES_COLORS[len(self.plotted) % len(SERIES_COLORS)]
+        )
+
+    def _add_line(self, plotted, source):
+        """The line of `plotted` for `source`, made at that source's first sample:
+        the signal's colour for TX, thinner and lighter for RX (TODO 7.15)."""
+        series = QLineSeries()
+        series.setName(f"{plotted.label} · {source}")
+        self.chart.addSeries(series)
+        series.attachAxis(self.axis_x)
+        series.attachAxis(self.axis_y)
+        if source == SOURCE_RX:
+            pen = QPen(plotted.color.lighter(RX_LIGHTER), RX_LINE_WIDTH)
+        else:
+            pen = QPen(plotted.color, LINE_WIDTH)
+        series.setPen(pen)  # after addSeries: the theme sets its own
+        line = PlotSeries(series, plotted, source)
+        plotted.lines[source] = line
+        self.lines.append(line)
+        for marker in self.chart.legend().markers(series):
+            marker.clicked.connect(lambda line=line: self.toggle_line(line))
+        return line
+
+    def toggle_line(self, line):
+        """Hide or show one line (a click on its legend entry); Y fits the
+        visible lines. Its legend entry stays, struck out and dimmed."""
+        visible = not line.series.isVisible()
+        line.series.setVisible(visible)
+        for marker in self.chart.legend().markers(line.series):
+            marker.setVisible(True)  # Qt hides the entry with its series
+            font = marker.font()
+            font.setStrikeOut(not visible)
+            marker.setFont(font)
+            color = QColor(marker.labelBrush().color())
+            color.setAlphaF(1.0 if visible else HIDDEN_ALPHA)
+            marker.setLabelBrush(QBrush(color))
+        self._rescale(self._t_last)
+
+    def _drop_lines(self, plotted):
+        for line in plotted.lines.values():
+            self.chart.removeSeries(line.series)
+            self.lines.remove(line)
+        plotted.lines.clear()
+
     def remove_selected(self):
         label = self.cb_active.currentText()
-        plot = next((p for p in self.plots if p.label == label), None)
-        if plot is None:
+        plotted = next((p for p in self.plotted if p.label == label), None)
+        if plotted is None:
             return
-        self.chart.removeSeries(plot.series)
-        self.plots.remove(plot)
+        self._drop_lines(plotted)
+        self.plotted.remove(plotted)
         self.cb_active.removeItem(self.cb_active.currentIndex())
         keys = self.keys()
         self.anomalies = {k: v for k, v in self.anomalies.items() if k in keys}
@@ -429,9 +507,9 @@ class SignalPlotWindow(QWidget):
         self.keys_changed.emit()
 
     def clear(self):
-        for plot in self.plots:
-            self.chart.removeSeries(plot.series)
-        self.plots.clear()
+        for plotted in self.plotted:
+            self._drop_lines(plotted)
+        self.plotted.clear()
         self.cb_active.clear()
         self.anomalies = {}
         self.view.viewport().update()
@@ -439,13 +517,14 @@ class SignalPlotWindow(QWidget):
 
     def clear_traces(self):
         """Empty the traces and anomaly bands, keep the signals (TODO 7.14): the
-        next sample starts the time axis again, as in a new window."""
-        for plot in self.plots:
-            plot.xs = []
-            plot.ys = []
-            plot.buckets = []
-            plot.count = 0
-            plot.series.clear()
+        next sample starts the time axis again, as in a new window. The lines
+        stay too, hidden or shown as they were."""
+        for line in self.lines:
+            line.xs = []
+            line.ys = []
+            line.buckets = []
+            line.count = 0
+            line.series.clear()
         self.anomalies = {}
         self._t0 = None
         self._t_last = 0.0
@@ -464,7 +543,7 @@ class SignalPlotWindow(QWidget):
 
     def keys(self):
         """The (frame_id, is_ext) of every plotted signal."""
-        return {p.key() for p in self.plots}
+        return {p.key() for p in self.plotted}
 
     def set_dbc(self, dbc_loader):
         """Follow a DBC change (TODO 7.8 parallel): drop series, refill combos."""
@@ -477,27 +556,29 @@ class SignalPlotWindow(QWidget):
 
     # --- feed (GUI thread) ---
 
-    def feed(self, frame_id, is_ext, data, timestamp=None):
+    def feed(self, frame_id, is_ext, data, timestamp=None, source=SOURCE_RX):
         """One frame (now, unless `timestamp` is given); see feed_samples."""
         ts = time.time() if timestamp is None else timestamp
-        self.feed_samples([(frame_id, is_ext, data, ts)])
+        self.feed_samples([(frame_id, is_ext, data, ts)], source)
 
-    def feed_samples(self, samples):
+    def feed_samples(self, samples, source=SOURCE_RX):
         """Append every sample of a plotted frame (TODO 7.10).
 
-        `samples` = [(frame_id, is_ext, data, timestamp[, label])], timestamp
-        in seconds on the time.time() scale (PCAN hardware time is a constant
-        offset from it). Each value is placed at its own time, so none is lost
-        between two refreshes; the axes are rescaled once per batch. `label`
-        (TX samples only) = the script's anomaly label or None: it opens,
-        extends or closes the frame's anomaly interval (TODO 7.11).
+        `samples` = [(frame_id, is_ext, data, timestamp[, label])] from one
+        `source` (SOURCE_RX: the RX drain; SOURCE_TX: sent frames), in time
+        order; they go to that source's line of each signal (TODO 7.15).
+        Timestamps are seconds on the time.time() scale (PCAN hardware time is
+        an offset from it). Each value is placed at its own time, so none is
+        lost between two refreshes; the axes are rescaled once per batch.
+        `label` (TX samples only) = the script's anomaly label or None: it
+        opens, extends or closes the frame's anomaly interval (TODO 7.11).
         """
-        if not self.plots:
+        if not self.plotted:
             return
         by_key = {}
-        for plot in self.plots:
-            by_key.setdefault(plot.key(), []).append(plot)
-        new = {}  # id(plot) -> [(t, value)] of this batch
+        for plotted in self.plotted:
+            by_key.setdefault(plotted.key(), []).append(plotted)
+        new = {}  # id(line) -> (line, [(t, value)] of this batch)
         t_last = None
         for frame_id, is_ext, data, ts, *label in samples:
             key = (frame_id, bool(is_ext))
@@ -511,27 +592,25 @@ class SignalPlotWindow(QWidget):
             if label:
                 self._mark(key, t, label[0])
             payload = bytes(data)
-            for plot in matched:
+            for plotted in matched:
                 try:
-                    value = float(decode_signal(payload, plot.signal))
+                    value = float(decode_signal(payload, plotted.signal))
                 except Exception:
                     continue
-                new.setdefault(id(plot), []).append((t, value))
+                line = plotted.lines.get(source) or self._add_line(plotted, source)
+                new.setdefault(id(line), (line, []))[1].append((t, value))
         if t_last is None:
             return
         changed = set()
-        for plot in self.plots:
-            batch = new.get(id(plot))
-            if not batch:
-                continue
-            plot.xs.extend(t for t, _ in batch)
-            plot.ys.extend(v for _, v in batch)
-            excess = len(plot.xs) - MAX_SAMPLES
+        for line, batch in new.values():
+            line.xs.extend(t for t, _ in batch)
+            line.ys.extend(v for _, v in batch)
+            excess = len(line.xs) - MAX_SAMPLES
             if excess > 0:
-                del plot.xs[:excess]
-                del plot.ys[:excess]
-            self._bucket(plot, batch)
-            changed.add(id(plot))
+                del line.xs[:excess]
+                del line.ys[:excess]
+            self._bucket(line, batch)
+            changed.add(id(line))
         self._t_last = max(self._t_last, t_last)
         self._rescale(self._t_last, changed)
         if self.anomalies:
@@ -562,15 +641,15 @@ class SignalPlotWindow(QWidget):
             )
         return bands
 
-    def _bucket(self, plot, samples):
-        """Fold samples (time order) into the plot's slots and replace, silently,
+    def _bucket(self, line, samples):
+        """Fold samples (time order) into the line's slots and replace, silently,
         the series points of every slot they touched (the last one and new ones).
 
         QtCharts rebuilds the whole line on every point signal, so the points
         change with signals blocked and _rescale redraws once per batch.
         """
         w = self._bucket_w
-        buckets = plot.buckets
+        buckets = line.buckets
         last = buckets[-1] if buckets else None
         first = len(buckets)  # first slot whose points change
         if last is not None and int(samples[0][0] // w) <= last.idx:
@@ -589,39 +668,40 @@ class SignalPlotWindow(QWidget):
             pts = b.points()
             b.n_pts = len(pts)
             points.extend(pts)
-        series = plot.series
+        series = line.series
         series.blockSignals(True)
         if old:
-            series.removePoints(plot.count - old, old)
+            series.removePoints(line.count - old, old)
         series.append(points)
         series.blockSignals(False)
-        plot.count += len(points) - old
+        line.count += len(points) - old
 
-    def _rebuild(self, plot):
+    def _rebuild(self, line):
         """Re-slot every kept sample: the slot width changed with the window."""
-        plot.buckets = []
-        plot.count = 0
-        plot.series.blockSignals(True)
-        plot.series.clear()
-        plot.series.blockSignals(False)
-        if plot.xs:
-            self._bucket(plot, list(zip(plot.xs, plot.ys)))
+        line.buckets = []
+        line.count = 0
+        line.series.blockSignals(True)
+        line.series.clear()
+        line.series.blockSignals(False)
+        if line.xs:
+            self._bucket(line, list(zip(line.xs, line.ys)))
 
     def _window_changed(self):
         self._bucket_w = self.sp_window.value() / PLOT_BUCKETS
-        for plot in self.plots:
-            self._rebuild(plot)
-        self._rescale(self._t_last, {id(p) for p in self.plots})
+        for line in self.lines:
+            self._rebuild(line)
+        self._rescale(self._t_last, {id(line) for line in self.lines})
 
     def _rescale(self, t, changed=()):
-        """Scroll X to end at `t`, trim what left the window, fit Y.
+        """Scroll X to end at `t`, trim what left the window, fit Y to the
+        visible lines.
 
-        `changed` = ids of the plots whose points were changed silently: an
+        `changed` = ids of the lines whose points were changed silently: an
         axis change redraws every series, otherwise they are redrawn here.
         """
         changed = set(changed)
         window = self.sp_window.value()
-        x_lo = max(0.0, t - window)
+        x_lo = t - window
         # Trim samples, slots and anomaly intervals older than the window, find
         # the Y extent
         for key, intervals in list(self.anomalies.items()):
@@ -631,31 +711,35 @@ class SignalPlotWindow(QWidget):
             else:
                 del self.anomalies[key]
         lo = hi = None
-        for plot in self.plots:
-            drop = bisect_left(plot.xs, x_lo)
+        for line in self.lines:
+            drop = bisect_left(line.xs, x_lo)
             if drop:
-                del plot.xs[:drop]
-                del plot.ys[:drop]
+                del line.xs[:drop]
+                del line.ys[:drop]
             n = pts = 0
-            for b in plot.buckets:
+            for b in line.buckets:
                 if b.last[0] >= x_lo:
                     break
                 n += 1
                 pts += b.n_pts
             if n:
-                del plot.buckets[:n]
-                plot.series.blockSignals(True)
-                plot.series.removePoints(0, pts)
-                plot.series.blockSignals(False)
-                plot.count -= pts
-                changed.add(id(plot))
-            if plot.buckets:
-                p_lo = min(b.low[1] for b in plot.buckets)
-                p_hi = max(b.high[1] for b in plot.buckets)
+                del line.buckets[:n]
+                line.series.blockSignals(True)
+                line.series.removePoints(0, pts)
+                line.series.blockSignals(False)
+                line.count -= pts
+                changed.add(id(line))
+            if line.buckets and line.series.isVisible():
+                p_lo = min(b.low[1] for b in line.buckets)
+                p_hi = max(b.high[1] for b in line.buckets)
                 lo = p_lo if lo is None else min(lo, p_lo)
                 hi = p_hi if hi is None else max(hi, p_hi)
+        # X starts at 0 for the first window, or at a sample stamped before the
+        # first one fed: the TX refresh and the RX drain deliver up to ~100 ms
+        # apart, so the other source's first samples can be X < 0 (TODO 7.15)
+        first = min((line.xs[0] for line in self.lines if line.xs), default=0.0)
         before = self._ranges()
-        self.axis_x.setRange(x_lo, max(window, t))
+        self.axis_x.setRange(min(max(0.0, x_lo), first), max(window, t))
         self._update_ticks()
         if lo is not None:
             if lo == hi:
@@ -665,9 +749,9 @@ class SignalPlotWindow(QWidget):
         if self._ranges() != before:
             self.view.viewport().update()  # the sub-grid is not part of the scene
         elif changed:
-            for plot in self.plots:
-                if id(plot) in changed:
-                    plot.series.pointsReplaced.emit()  # one redraw from all points
+            for line in self.lines:
+                if id(line) in changed:
+                    line.series.pointsReplaced.emit()  # one redraw from all points
 
     def _update_ticks(self, *_):
         """Put a clock label on every step-multiple of the local time in view.

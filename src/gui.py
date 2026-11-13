@@ -54,7 +54,7 @@ import can
 from src.can_interface import CANInterface
 from src.exceptions_logger import log_exception, __version__, log_dir as LOG_DIR
 from src.xmetro_class import XMetroWindow
-from src.signal_plot_class import SignalPlotWindow
+from src.signal_plot_class import SOURCE_RX, SignalPlotWindow
 from src.vagiletta_programmer_class import VagilettaWindow
 from src.received_frames_class import ReceivedFramesWindow
 from src.trace_replay import MAX_GAP_S
@@ -705,11 +705,13 @@ class MainWindow(TxPanelMixin, SliderPanelMixin, WorkspaceMixin, QMainWindow):
             if shiboken6.isValid(window):
                 window.feed(frame_id, is_ext, data)
 
-    def _feed_plots(self, samples):
-        """GUI thread: every RX or TX sample of the plotted frames (TODO 7.10)."""
+    def _feed_plots(self, samples, source=SOURCE_RX):
+        """GUI thread: every RX or TX sample of the plotted frames (TODO 7.10).
+        `source` = SOURCE_RX (the RX drain's samples_received) or SOURCE_TX
+        (sent frames, from _tx_refresh): its own line in the plot (TODO 7.15)."""
         for window in self.signal_plot_windows:
             if shiboken6.isValid(window):
-                window.feed_samples(samples)
+                window.feed_samples(samples, source)
 
     def _update_plot_keys(self):
         """The frames any open Signal Plot shows: only these are collected, in
