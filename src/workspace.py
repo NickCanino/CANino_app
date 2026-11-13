@@ -47,6 +47,7 @@ import os
 from src.dbc_loader import load_dbc
 from src.exceptions_logger import log_exception, __version__
 from src.tx_model import CAN_MAX_STD_ID, CAN_MAX_EXT_ID
+from src.utils import ID_FORMATS
 
 RECENT_MAX = 8
 WORKSPACE_FORMAT = "canino-workspace"
@@ -116,11 +117,19 @@ def migrate(config):
             p = p.replace("\\", "/")
         return p
 
+    # View -> CAN ID format (1.7.3, TODO 14.4): optional, so no version bump -
+    # older CANinos ignore it and show hex. Missing = hex.
+    id_format = config.get("id_format", "hex")
+    if id_format not in ID_FORMATS:
+        notes.append(f"Unknown CAN ID format {id_format!r}: hexadecimal used.")
+        id_format = "hex"
+
     out = {
         "format": WORKSPACE_FORMAT,
         "version": WORKSPACE_VERSION,
         "dbc_file": path(config.get("dbc_file")),
         "global_script": path(config.get("global_script")),
+        "id_format": id_format,
         "signals": [],
         "sliders": [],
     }
@@ -343,6 +352,7 @@ class WorkspaceMixin:
                 self.dbc.dbc_filename if self.dbc is not None else None, base
             ),
             "global_script": self._to_workspace_path(self.global_script_path, base),
+            "id_format": self.id_format,  # view only: "id" below stays hex
             "signals": [
                 {
                     "enabled": entry.enabled,
@@ -456,6 +466,7 @@ class WorkspaceMixin:
             self._clear_workspace()
             self._set_workspace_path(filename)
             base = os.path.dirname(os.path.abspath(filename))
+            self.set_id_format(config["id_format"])  # TODO 14.4
 
             # Loads DBC if existing
             dbc_path = self._from_workspace_path(config["dbc_file"], base)

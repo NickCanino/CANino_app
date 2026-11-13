@@ -37,7 +37,14 @@ from PySide6.QtWidgets import (
     QStatusBar,
     QToolBar,
 )
-from PySide6.QtGui import QAction, QIcon, QKeySequence, QPixmap, QDesktopServices
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QIcon,
+    QKeySequence,
+    QPixmap,
+    QDesktopServices,
+)
 from PySide6.QtCore import Qt, QTimer, QUrl
 import shiboken6
 import os
@@ -51,7 +58,7 @@ from src.signal_plot_class import SignalPlotWindow
 from src.vagiletta_programmer_class import VagilettaWindow
 from src.received_frames_class import ReceivedFramesWindow
 from src.trace_replay import MAX_GAP_S
-from src.utils import resource_path
+from src.utils import ID_FORMATS, resource_path
 from src.tx_panel import TxPanelMixin
 from src.slider_panel import SliderPanelMixin
 from src.workspace import WorkspaceMixin
@@ -129,6 +136,7 @@ class MainWindow(TxPanelMixin, SliderPanelMixin, WorkspaceMixin, QMainWindow):
         self.workspace_path = None  # file of the last Load / Save (TODO 6.6)
         self._dirty = False  # unsaved changes since the last Load/Save (TODO 6.8)
         self._loading = False  # True while load_config rebuilds the workspace
+        self.id_format = "hex"  # View -> CAN ID format, saved in the workspace
 
         # --- MENU ---
         menubar = QMenuBar(self)
@@ -424,6 +432,8 @@ class MainWindow(TxPanelMixin, SliderPanelMixin, WorkspaceMixin, QMainWindow):
             dock.dockLocationChanged.connect(self._schedule_dock_order)
             dock.topLevelChanged.connect(self._schedule_dock_order)
             dock.visibilityChanged.connect(self._schedule_dock_order)
+        self.view_menu.addSeparator()
+        self._build_id_format_menu()
 
         # --- STATUS BAR: bus state, busload, linked DBC, logos ---
         status = QStatusBar(self)
@@ -446,6 +456,38 @@ class MainWindow(TxPanelMixin, SliderPanelMixin, WorkspaceMixin, QMainWindow):
         self.refresh_bus_list()
         # Load the default workspace at start-up, if it exists
         self.load_config(auto=True)
+
+    def _build_id_format_menu(self):
+        """View -> CAN ID format: hex or decimal IDs in the TX/RX tables (TODO 14.4)."""
+        menu = self.view_menu.addMenu("CAN ID format")
+        group = QActionGroup(self)  # exclusive: one format at a time
+        self.id_format_actions = {}
+        for fmt, text in (
+            ("hex", "Hexadecimal (0x123, extended 0x00000123)"),
+            ("dec", "Decimal (291, extended e-291)"),
+        ):
+            action = QAction(text, self, checkable=True)
+            action.setChecked(fmt == self.id_format)
+            action.triggered.connect(lambda _=False, f=fmt: self.set_id_format(f))
+            group.addAction(action)
+            menu.addAction(action)
+            self.id_format_actions[fmt] = action
+
+    def set_id_format(self, fmt):
+        """Hex or decimal IDs in the TX/RX tables and the Add ID form (TODO 14.4).
+
+        A view setting only: files, logs and messages keep hex. It is saved in
+        the workspace, so a change marks the workspace unsaved.
+        """
+        if fmt not in ID_FORMATS:
+            fmt = "hex"
+        self.id_format_actions[fmt].setChecked(True)  # no triggered: no loop
+        if fmt == self.id_format:
+            return
+        self.id_format = fmt
+        self.tx_model.set_id_format(fmt)
+        self.rx_window.set_id_format(fmt)
+        self._mark_dirty()
 
     def open_log_folder(self):
         """Logs live in the user's app data now, not next to the exe (TODO 9.3)."""

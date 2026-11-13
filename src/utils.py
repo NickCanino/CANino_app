@@ -1,5 +1,6 @@
 import sys
 import os
+import re
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -15,10 +16,40 @@ def resource_path(relative_path):
     return os.path.join(base_path, relative_path)
 
 
-def format_can_id(frame_id: int, is_ext: bool = False) -> str:
+ID_FORMATS = ("hex", "dec")  # View -> CAN ID format (TODO 14.4)
+EXT_DEC_PREFIX = "e-"  # decimal view: marks a 29-bit ID, e.g. e-291
+_HEX_ID = re.compile(r"0[xX][0-9a-fA-F]+")
+_DEC_ID = re.compile(r"[0-9]+")  # ASCII digits only: int() also takes "1_0"
+
+
+def format_can_id(frame_id: int, is_ext: bool = False, fmt: str = "hex") -> str:
     """0x123 for 11-bit IDs, 0x00000123 for 29-bit ones (PCAN-View style).
 
     The width alone tells a standard and an extended frame with the same
-    number apart, in the TX and RX tables and in the CSV.
+    number apart. With fmt="dec" (the decimal view of the tables, TODO 14.4):
+    291 for 11-bit IDs, e-291 for 29-bit ones. Files (workspace, CSV, traces)
+    and log messages always use hex.
     """
+    if fmt == "dec":
+        return f"{EXT_DEC_PREFIX}{frame_id}" if is_ext else str(frame_id)
     return f"0x{frame_id:08X}" if is_ext else f"0x{frame_id:03X}"
+
+
+def id_tooltip(frame_id: int, is_ext: bool) -> str:
+    """ID-cell tooltip of the TX/RX tables: ID format and both bases (TODO 14.4)."""
+    kind = "29-bit extended" if is_ext else "11-bit standard"
+    return f"{kind} ID: {format_can_id(frame_id, is_ext)} = {frame_id}"
+
+
+def parse_can_id(text) -> int:
+    """A typed ID: "0x" + hex digits = hexadecimal, digits only = decimal.
+
+    "0x123" -> 291, "291" -> 291, "123" -> 123 (decimal, not 0x123).
+    Raises ValueError for anything else (empty, "1A", "0x", "-5").
+    """
+    t = (text or "").strip()
+    if _HEX_ID.fullmatch(t):
+        return int(t[2:], 16)
+    if _DEC_ID.fullmatch(t):
+        return int(t)
+    raise ValueError(f"not a CAN ID: {text!r}")

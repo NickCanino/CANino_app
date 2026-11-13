@@ -24,25 +24,28 @@ the queue, so there is no lock, and a refresh only signals the rows it touched
 instead of rebuilding every cell (TODO 5.1, 5.2, 5.6).
 """
 
-import re
 import time
 from collections import deque
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt
 from PySide6.QtGui import QFont
 
-from src.utils import format_can_id
-
-# "id/mask" filter, hex with or without 0x, e.g. "100/700" or "0x18DAF1/0x1FFFFF"
-_ID_MASK = re.compile(r"^\s*(0x)?([0-9a-fA-F]+)\s*/\s*(0x)?([0-9a-fA-F]+)\s*$")
+from src.utils import format_can_id, id_tooltip, parse_can_id
 
 
 def parse_id_mask(text):
-    """(value, mask) if `text` is an `id/mask` hex filter, else None."""
-    m = _ID_MASK.match(text or "")
-    if not m:
+    """(value, mask) if `text` is an `id/mask` filter, else None.
+
+    Each side is read like the Add ID field (TODO 14.4): 0x + hex digits =
+    hexadecimal, digits only = decimal - "0x100/0x700" or "256/1792".
+    """
+    parts = (text or "").split("/")
+    if len(parts) != 2:
         return None
-    return int(m.group(2), 16), int(m.group(4), 16)
+    try:
+        return parse_can_id(parts[0]), parse_can_id(parts[1])
+    except ValueError:
+        return None
 
 
 COLUMNS = (
@@ -101,7 +104,7 @@ class RxRow:
     def __init__(self, frame_id, is_ext, name=""):
         self.frame_id = frame_id
         self.is_ext = is_ext
-        self.id_text = format_can_id(frame_id, is_ext)
+        self.id_text = format_can_id(frame_id, is_ext)  # always hex: the CSV uses it
         self.name = name
         self.dlc = 0
         self.data = b""
@@ -149,6 +152,28 @@ class RxTableModel(QAbstractTableModel):
         self._names = {}
         self._mono = QFont("Courier New", 10)
         self._mono.setStyleHint(QFont.StyleHint.Monospace)
+        self._id_format = "hex"  # View -> CAN ID format (TODO 14.4)
+
+    # --- ID format (view only) ---
+
+    def id_format(self):
+        return self._id_format
+
+    def id_display(self, row):
+        """The ID of `row` as the ID column shows it."""
+        if self._id_format == "hex":
+            return row.id_text
+        return format_can_id(row.frame_id, row.is_ext, self._id_format)
+
+    def set_id_format(self, fmt):
+        """How the ID column shows the IDs (hex / dec); repaints that column."""
+        if fmt == self._id_format:
+            return
+        self._id_format = fmt
+        if self._rows:
+            self.dataChanged.emit(
+                self.index(0, RX_COL_0_id), self.index(len(self._rows) - 1, RX_COL_0_id)
+            )
 
     # --- updates, GUI thread only ---
 
@@ -230,17 +255,20 @@ class RxTableModel(QAbstractTableModel):
         row = self._rows[index.row()]
         col = index.column()
         if role == Qt.ItemDataRole.DisplayRole:
+            if col == RX_COL_0_id:
+                return self.id_display(row)
             return self._text(row, col)
         if role == SORT_ROLE:
             return self._sort_value(row, col)
+        if role == Qt.ItemDataRole.ToolTipRole and col == RX_COL_0_id:
+            return id_tooltip(row.frame_id, row.is_ext)
         if role == Qt.ItemDataRole.FontRole and col <= RX_COL_3_payload:
             return self._mono
         return None
 
     @staticmethod
     def _text(row, col):
-        if col == RX_COL_0_id:
-            return row.id_text
+        """Display text of every column but the ID (id_display, view format)."""
         if col == RX_COL_1_name:
             return row.name
         if col == RX_COL_2_dlc:
@@ -286,10 +314,11 @@ class RxTableModel(QAbstractTableModel):
 class RxFilterProxy(QSortFilterProxyModel):
     """Sorts (numeric SORT_ROLE) and filters the RX rows by a user query.
 
-    An `id/mask` query (e.g. "100/700") keeps the rows whose ID matches the
-    masked value; any other text is a case-insensitive substring match against
-    the ID, the DBC name and the payload. Capture is untouched: filtering only
-    hides rows in the view (TODO 5.12).
+    An `id/mask` query (e.g. "0x100/0x700", or decimal "256/1792") keeps the
+    rows whose ID matches the masked value; any other text is a
+    case-insensitive substring match against the ID as shown (hex or decimal
+    view, TODO 14.4), the DBC name and the payload. Capture is untouched:
+    filtering only hides rows in the view (TODO 5.12).
     """
 
     def __init__(self, parent=None):
@@ -307,9 +336,10 @@ class RxFilterProxy(QSortFilterProxyModel):
     def filterAcceptsRow(self, source_row, parent):
         if not self._query:
             return True
-        row = self.sourceModel().row_at(source_row)
+        model = self.sourceModel()
+        row = model.row_at(source_row)
         if self._id_mask is not None:
             value, mask = self._id_mask
             return (row.frame_id & mask) == (value & mask)
-        hay = f"{row.id_text} {row.name} {row.payload_text()}".lower()
+        hay = f"{model.id_display(row)} {row.name} {row.payload_text()}".lower()
         return self._query in hay

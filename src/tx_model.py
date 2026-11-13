@@ -50,7 +50,7 @@ from PySide6.QtWidgets import (
     QStyleOptionButton,
 )
 
-from src.utils import format_can_id
+from src.utils import format_can_id, id_tooltip
 
 # Columns
 TX_COL_0_del = 0
@@ -144,6 +144,7 @@ class TxEntry:
 
     @property
     def id_text(self):
+        """Always hex: the workspace file, logs and messages use it (TODO 14.4)."""
         return format_can_id(self.frame_id, self.is_ext)
 
 
@@ -173,6 +174,19 @@ class TxTableModel(QAbstractTableModel):
         self._mono = QFont("Courier New", 10)
         self._mono.setStyleHint(QFont.StyleHint.Monospace)
         self._error_color = QColor(ROW_ERROR_COLOR)
+        self._id_format = "hex"  # View -> CAN ID format (TODO 14.4)
+
+    # --- ID format (view only) ---
+
+    def id_format(self):
+        return self._id_format
+
+    def set_id_format(self, fmt):
+        """How the ID column shows the IDs (hex / dec); repaints that column."""
+        if fmt == self._id_format:
+            return
+        self._id_format = fmt
+        self._changed(0, len(self._entries) - 1, TX_COL_2_id, TX_COL_2_id)
 
     # --- entries ---
 
@@ -311,7 +325,7 @@ class TxTableModel(QAbstractTableModel):
             return e
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
             if col == TX_COL_2_id:
-                return e.id_text
+                return format_can_id(e.frame_id, e.is_ext, self._id_format)
             if col == TX_COL_3_fd:
                 return "RTR" if e.is_rtr else ("Y" if e.is_fd else "n")
             if col == TX_COL_4_name:
@@ -330,7 +344,7 @@ class TxTableModel(QAbstractTableModel):
             return self._sort_value(e, col)
         if role == Qt.ItemDataRole.ToolTipRole:
             if col == TX_COL_2_id:
-                return "29-bit extended ID" if e.is_ext else "11-bit standard ID"
+                return id_tooltip(e.frame_id, e.is_ext)
             if col == TX_COL_6_payload:
                 return f"Not sent - {e.error}" if e.error else ""
             if col == TX_COL_7_script:

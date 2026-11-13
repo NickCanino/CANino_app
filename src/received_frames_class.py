@@ -210,11 +210,13 @@ class ReceivedFramesWindow(QWidget):
         # --- Filter box: hides non-matching rows in the view only (TODO 5.12) ---
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText(
-            "ID, name or payload substring - or id/mask in hex, e.g. 100/700"
+            "ID, name or payload substring - or id/mask, e.g. 0x100/0x700"
         )
         self.filter_edit.setToolTip(
             "Show only matching rows. Capture is not affected: the trace, the CSV "
-            "and the statistics still see every frame."
+            "and the statistics still see every frame.\n"
+            "id/mask: 0x + hex digits = hexadecimal, digits only = decimal "
+            "(0x100/0x700 = 256/1792)."
         )
         self.filter_edit.textChanged.connect(self._apply_filter)
         self.filter_edit.setFixedWidth(FILTER_WIDTH)
@@ -246,7 +248,7 @@ class ReceivedFramesWindow(QWidget):
         self.table = QTableView()
         self.table.setModel(self.proxy)
         # Column widths
-        self.table.setColumnWidth(RX_COL_0_id, 90)
+        self.table.setColumnWidth(RX_COL_0_id, 100)  # e-536870911 fits (TODO 14.4)
         self.table.setColumnWidth(RX_COL_1_name, 100)
         self.table.setColumnWidth(RX_COL_2_dlc, 50)
         self.table.setColumnWidth(RX_COL_3_payload, 200)
@@ -467,6 +469,12 @@ class ReceivedFramesWindow(QWidget):
 
     def _apply_filter(self, text):
         self.proxy.set_query(text)
+
+    def set_id_format(self, fmt):
+        """View -> CAN ID format (TODO 14.4): the ID column, and the substring
+        filter, which matches the IDs as shown."""
+        self.model.set_id_format(fmt)
+        self.proxy.invalidateFilter()
 
     def _selected_row(self):
         """The source RxRow of the selected view row, or None."""
