@@ -156,7 +156,7 @@ Use the `Interface` selector to pick **PCAN-USB** (a PEAK adapter) or **Virtual*
 
    - a. Load a DBC file with `Load DBC` (many can be found in [opendbc](https://github.com/commaai/opendbc)). Messages already in the table are not added twice, and ID format, CAN FD flag, length and cycle time come from the DBC.
    - b. Load a saved workspace (`File → Load`), or
-   - c. Add frames manually with `Add ID`: one form for ID (hex), 29-bit extended ID, CAN FD, DLC, period and name. The form rejects out-of-range IDs and IDs already in the table.
+   - c. Add frames manually with `Add ID`: one form for ID, 29-bit extended ID, CAN FD, DLC, period and name. Type the ID as hexadecimal with `0x` (`0x123`) or as decimal digits only (`291`): **without `0x` the ID is decimal**, so `123` is 0x7B, not 0x123 (until 1.7.2 it was read as hex). The value is shown in both bases under the field. `e-291` (how the decimal view shows an extended ID) ticks `29-bit extended ID`. The form rejects out-of-range IDs and IDs already in the table.
 2. Select the adapter in the `Channel` drop-down (press refresh after plugging or unplugging one).
 3. Set the `Baudrate` of the network, between 5 kBit/s and 1 MBit/s, or `2 MBit/s (CANFD)` on an FD-capable channel, then press `Connect`.
 4. Configure the payloads:
@@ -165,6 +165,8 @@ Use the `Interface` selector to pick **PCAN-USB** (a PEAK adapter) or **Virtual*
    - b. Link a Python script to a row (`Link Script`) or to every row (`Link Global Script`), or
    - c. **With a DBC loaded**, drive one signal of a frame with a slider (`Add Slider`); a signal with a value table (enum) gets a drop-down of its named values instead of a slider.
 5. Set each row's `Period (ms)` (double-click the cell, 1–10000 ms), then press `Start TX`. Extended IDs are shown with 8 hex digits (`0x18FF0001`, `0x00000123`), standard IDs with 3 (`0x123`).
+
+**ID format (hex / decimal).** **View → CAN ID format** switches the ID column of the TX and RX tables between hexadecimal (`0x123`, extended `0x00000123`) and decimal (`291`, extended `e-291`). The ID cell's tooltip always shows both. The choice is saved in the workspace (`id_format`). Files are not affected: the workspace `id`, the CSV, traces and the log file always write hex.
 
 > Rows can be added, deleted, enabled or disabled, and periods changed, while transmitting: only the affected row changes, the others keep their timing. Linking a script or adding a slider also takes effect during transmission.
 >
@@ -201,7 +203,7 @@ Use the `Interface` selector to pick **PCAN-USB** (a PEAK adapter) or **Virtual*
 
 Standard and extended frames with the same number are separate rows. Error frames reported by the adapter are counted (see the bus status tooltip), not shown as data.
 
-**Filter.** The `Filter` box above the table hides rows that do not match: a substring of the ID, DBC name or payload, or an `id/mask` in hex (e.g. `100/700` keeps IDs whose masked value is `0x100`). Filtering only changes the view — the trace, the CSV and the statistics still see every frame.
+**Filter.** The `Filter` box above the table hides rows that do not match: a substring of the ID as shown (hex or decimal view), DBC name or payload, or an `id/mask` (e.g. `0x100/0x700` keeps IDs whose masked value is `0x100`). Like in `Add ID`, `0x` = hex and digits only = decimal: `256/1792` is the same filter, and `100/700` is decimal (until 1.7.2 it was hex). Filtering only changes the view — the trace, the CSV and the statistics still see every frame.
 
 **Decoded signals.** When a DBC is loaded, selecting a row shows its DBC signals (name, value, unit, enum text) in the panel below the table, decoded from the row's latest payload and updated live while frames arrive.
 
@@ -286,7 +288,8 @@ Both follow `Load` / `Load DBC`: changing the DBC updates their available signal
 | `app_version` | the CANino version that saved the file (information only) |
 | `dbc_file` | DBC file |
 | `global_script` | global payload script |
-| `signals` | one entry per TX row: `enabled`, `id` (`"0x123"`), `ext`, `fd` and `rtr` (`true`/`false`), `name`, `period` (ms), `payload` (`"00 11 …"`), `dlc`, `script_path` |
+| `id_format` | `"hex"` or `"dec"`: the ID view of the tables (**View → CAN ID format**); optional, missing = `"hex"` |
+| `signals` | one entry per TX row: `enabled`, `id` (`"0x123"`, always hex), `ext`, `fd` and `rtr` (`true`/`false`), `name`, `period` (ms), `payload` (`"00 11 …"`), `dlc`, `script_path` |
 | `sliders` | one entry per slider: `msg_name`, `signal_name`, `frame_id`, `is_ext`, `value` (physical value), `unit` |
 
 - **Older files load.** A file without `version` (CANino 1.5 and earlier) is converted when it is loaded: missing ID formats are taken from the ID (above `0x7FF` = extended), missing or `null` CAN FD flags mean classic CAN, `\` in paths becomes `/`, old slider positions become values, and scripts linked under the template names used before August 2025 are found under their new names. `File → Load` lists what was converted; `Save` writes the new format. Rows that cannot be read (bad or duplicate IDs) are skipped and listed. A file written by a newer CANino is refused and the current workspace is kept.

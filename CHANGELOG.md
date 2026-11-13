@@ -13,8 +13,18 @@ Added
   row; it keeps its place, enable state, script and payload bytes.
 - **Signal Plot Clear button**: empties the plotted traces and anomaly bands;
   the selected signals stay, and the time axis restarts at the next sample.
+- **View → CAN ID format**: the TX and RX tables show IDs in hexadecimal
+  (`0x123`, extended `0x00000123`) or decimal (`291`, extended `e-291`); the
+  ID tooltip shows both. Saved in the workspace as `id_format` (optional:
+  older 1.7.x versions ignore it). Files, CSV, traces and logs stay hex.
 
 Changed
+- **Add ID / Edit Properties ID field**: `0x` + hex digits = hexadecimal,
+  digits only = **decimal** — `123` is now 0x7B, no longer 0x123. The typed
+  value is shown in both bases under the field; `e-291` ticks the 29-bit box.
+- **RX filter `id/mask`** follows the same rule: `0x100/0x700` or
+  `256/1792`; `100/700` is now decimal.
+- TX and RX ID columns 10 px wider (decimal extended IDs, `e-536870911`).
 - **Signal Plot time axis** shows the computer's clock (hh:mm:ss) instead of
   seconds from the first sample: it starts at the first sample's time (shown
   with milliseconds in the axis title) and has a label on every multiple of
