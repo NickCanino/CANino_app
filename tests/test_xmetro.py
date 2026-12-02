@@ -154,5 +154,68 @@ class WindowTests(Base):
         self.assertEqual(self.mw.xmetro_windows, [])
 
 
+class WindowSizeTests(Base):
+    """14.6 / 14.7: one gauge big at the start; the canvas follows the gauges."""
+
+    def setUp(self):
+        super().setUp()
+        self.mw.open_xmetro_window()
+        self.win = self.mw.xmetro_windows[-1]
+        QCoreApplication.processEvents()
+        self.size = self.win.size()
+
+    def bars(self):
+        QCoreApplication.processEvents()
+        sa = self.win.scroll_area
+        return (
+            sa.horizontalScrollBar().maximum() > 0,
+            sa.verticalScrollBar().maximum() > 0,
+        )
+
+    def add(self, n):
+        for _ in range(n):
+            self.win.add_gauge()
+        return self.bars()
+
+    def test_starts_one_cell_big(self):
+        cell_w, cell_h = self.win.cell_size()
+        view = self.win.scroll_area.viewport()
+        self.assertGreaterEqual(view.width(), cell_w)
+        self.assertGreaterEqual(view.height(), cell_h)
+        self.assertLess(self.size.width(), 2 * cell_w)
+        self.assertLess(self.size.height(), 2 * cell_h)
+        self.assertEqual(self.bars(), (False, False))
+        self.assertEqual(self.add(1), (False, False))
+
+    def test_more_gauges_bring_bars_not_a_bigger_window(self):
+        self.assertEqual(self.add(2), (True, False))  # 2nd: first still whole
+        self.assertEqual(self.add(4), (True, True))  # 6th: next row
+        self.assertEqual(self.win.size(), self.size)
+
+    def test_removing_gauges_shrinks_the_canvas(self):
+        self.add(6)
+        for g in list(self.win.gauges)[1:]:
+            self.win.remove_gauge(g)
+        self.assertEqual(self.bars(), (False, False))
+        self.assertEqual(self.win.occupied_extent(), (1, 1))
+
+    def test_drop_outside_the_view_grows_canvas_and_scrolls(self):
+        from PySide6.QtCore import QPoint
+
+        self.add(1)
+        g = self.win.gauges[0]
+        cell_w, _ = self.win.cell_size()
+        g.snap_to_grid(QPoint(2 * cell_w, 0))  # what a drag past the edge does
+        self.assertEqual((g.row, g.col), (0, 2))
+        self.assertEqual(self.win.occupied_extent(), (3, 1))
+        self.assertEqual(self.bars(), (True, False))
+        self.win.gauge_dropped(g)
+        bar = self.win.scroll_area.horizontalScrollBar()
+        left = g.x() - bar.value()
+        self.assertGreaterEqual(left, 0)
+        self.assertLessEqual(left + g.width(), self.win.scroll_area.viewport().width())
+        self.assertEqual(self.win.size(), self.size)
+
+
 if __name__ == "__main__":
     unittest.main()

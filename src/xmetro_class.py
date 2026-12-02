@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
 )
 from PySide6.QtGui import QPainter, QColor, QPen, QFont, QIcon
-from PySide6.QtCore import Qt, QPointF
+from PySide6.QtCore import Qt, QPointF, QSize
 
 from src.dbc_loader import decode_signal, signal_range, dbc_bit_label
 from src.utils import resource_path, format_can_id
@@ -46,7 +46,6 @@ class XMetroWindow(QWidget):
         name = os.path.basename(getattr(dbc_loader, "dbc_filename", "") or "")
         self.setWindowTitle(f"XMetro Gauges - {name}" if name else "XMetro Gauges")
         self.setWindowIcon(QIcon(resource_path("resources/figures/app_logo.ico")))
-        self.setMinimumSize(800, 600)
 
         self.dbc = dbc_loader
 
@@ -66,6 +65,7 @@ class XMetroWindow(QWidget):
         btn_add_gauge.setFixedSize(120, 30)
         btn_add_gauge.clicked.connect(self.add_gauge)
         layout.addWidget(btn_add_gauge)
+        self.btn_add_gauge = btn_add_gauge
 
         # Scroll area for gauges
         self.scroll_area = QScrollArea()
@@ -81,15 +81,86 @@ class XMetroWindow(QWidget):
         self.grid_spacing = 10  # Spacing between grid cells
         self.gauges = []
 
-        # Container widget for gauges
+        # Canvas of the gauges: as big as the occupied cells (TODO 14.7)
         self.gauge_container = QWidget()
         self.gauge_container.setStyleSheet("background-color: #1e1e1e;")
         self.gauge_container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.gauge_container.setMinimumSize(
-            (self.gauge_size[0] + self.grid_spacing) * self.grid_cols,
-            (self.gauge_size[1] + self.grid_spacing) * self.grid_rows,
-        )  # Initial size
         self.scroll_area.setWidget(self.gauge_container)
+        self.resize(self.one_gauge_size())
+
+    def cell_size(self):
+        """Width and height of one grid cell: a gauge plus the spacing."""
+        return (
+            self.gauge_size[0] + self.grid_spacing,
+            self.gauge_size[1] + self.grid_spacing,
+        )
+
+    def one_gauge_size(self):
+        """Window size that shows one grid cell (TODO 14.6).
+
+        One scroll-bar extent is reserved on each axis: when a 2nd gauge brings
+        the horizontal bar, the first one is still shown whole and no vertical
+        bar appears.
+        """
+        cell_w, cell_h = self.cell_size()
+        m = self.layout().contentsMargins()
+        frame = 2 * self.scroll_area.frameWidth()
+        bar = self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)
+        width = m.left() + m.right() + frame + cell_w + bar
+        height = (
+            m.top()
+            + m.bottom()
+            + self.btn_add_gauge.height()
+            + self.layout().spacing()
+            + frame
+            + cell_h
+            + bar
+        )
+        return QSize(width, height)
+
+    def occupied_extent(self):
+        """(columns, rows) up to the last occupied cell; (0, 0) with no gauge."""
+        cells = [
+            (r, c)
+            for r in range(self.grid_rows)
+            for c in range(self.grid_cols)
+            if self.grid[r][c]
+        ]
+        if not cells:
+            return 0, 0
+        return max(c for _, c in cells) + 1, max(r for r, _ in cells) + 1
+
+    def _fit_canvas(self):
+        """Canvas = the occupied cells; the window keeps its size (TODO 14.7).
+
+        Scroll bars appear only when a gauge lies outside the view. A lower
+        minimum does not shrink a widget, so the canvas is resized here too.
+        """
+        cols, rows = self.occupied_extent()
+        cell_w, cell_h = self.cell_size()
+        need = QSize(cols * cell_w, rows * cell_h)
+        self.gauge_container.setMinimumSize(need)
+        self.gauge_container.resize(self.scroll_area.viewport().size().expandedTo(need))
+
+    def gauge_dropped(self, gauge):
+        """After a drag: a gauge not wholly in view is scrolled to its cell's corner."""
+        view = self.scroll_area.viewport()
+        for bar, start, size, span in (
+            (
+                self.scroll_area.horizontalScrollBar(),
+                gauge.x(),
+                gauge.width(),
+                view.width(),
+            ),
+            (
+                self.scroll_area.verticalScrollBar(),
+                gauge.y(),
+                gauge.height(),
+                view.height(),
+            ),
+        ):
+            if start < bar.value() or start + size > bar.value() + span:
+                bar.setValue(start)
 
     def add_gauge(self):
         # First free cell of the grid
@@ -118,6 +189,7 @@ class XMetroWindow(QWidget):
 
         self.gauges.append(gauge_widget)
         self.grid[row][col] = 1  # Mark the cell as taken
+        self._fit_canvas()
 
     def set_dbc(self, dbc_loader):
         """Follow a DBC change after the window was opened (TODO 7.8).
@@ -138,6 +210,7 @@ class XMetroWindow(QWidget):
             self.grid[gauge.row][gauge.col] = 0
         gauge.hide()
         gauge.deleteLater()
+        self._fit_canvas()
 
     def find_first_free_position(self):
         # Look for the first free cell
@@ -151,6 +224,7 @@ class XMetroWindow(QWidget):
         # Update the occupancy grid
         self.grid[old_row][old_col] = 0  # Free the old cell
         self.grid[new_row][new_col] = 1  # Take the new cell
+        self._fit_canvas()
 
     def feed(self, frame_id, is_ext, payload):
         """Update every gauge showing this frame (std and ext kept apart)."""
@@ -268,6 +342,10 @@ class DraggableGaugeBox(QFrame):
 
     def mouseReleaseEvent(self, event):
         self.setCursor(Qt.CursorShape.ArrowCursor)
+        if self.drag_start_position is not None:
+            # Scrolled only on release: scrolling mid-drag shifts the mouse in
+            # canvas coordinates, and the gauge would run to the grid's end
+            self.xmetro.gauge_dropped(self)
         self.drag_start_position = None
 
     def snap_to_grid(self, new_pos):
