@@ -333,6 +333,19 @@ class RxFilterProxy(QSortFilterProxyModel):
         self._id_mask = parse_id_mask(text)
         self.invalidateFilter()
 
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        """Row numbers = position in the view, 1..N for any sort or filter.
+
+        The base class maps a row header to its source row, i.e. the arrival
+        order, so the numbers moved with the rows and left gaps (TODO 14.5).
+        """
+        if (
+            role == Qt.ItemDataRole.DisplayRole
+            and orientation == Qt.Orientation.Vertical
+        ):
+            return section + 1
+        return super().headerData(section, orientation, role)
+
     def filterAcceptsRow(self, source_row, parent):
         if not self._query:
             return True

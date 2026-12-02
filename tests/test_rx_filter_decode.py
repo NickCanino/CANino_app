@@ -8,6 +8,8 @@ import unittest
 
 import qt_harness as h  # noqa: F401  (must come before src imports)
 
+from PySide6.QtCore import Qt  # noqa: E402
+
 import src.can_interface as ci  # noqa: E402
 import src.dbc_loader as dbc_loader  # noqa: E402
 import src.gui as gui  # noqa: E402
@@ -95,6 +97,63 @@ class FilterTests(unittest.TestCase):
         self.rx.filter_edit.setText("nothing-matches")
         self.assertEqual(self.view_ids(), [])
         self.assertEqual(self.rx.model.rowCount(), 4)  # all rows still captured
+
+
+class RowNumberTests(unittest.TestCase):
+    """14.5: the row header counts 1..N top-down, whatever the sort or filter."""
+
+    def setUp(self):
+        self.rx = ReceivedFramesWindow(make_dbc())
+
+    def tearDown(self):
+        h.dispose(self.rx)
+
+    def push(self, *ids):
+        for fid in ids:
+            self.rx.push_frame(fid, b"\x00" * 8, 8, False, None, fid > 0x7FF)
+        self.rx.drain()
+
+    def numbers(self):
+        proxy = self.rx.proxy
+        return [
+            proxy.headerData(r, Qt.Orientation.Vertical, Qt.ItemDataRole.DisplayRole)
+            for r in range(proxy.rowCount())
+        ]
+
+    def test_sorted_rows_are_numbered_by_position(self):
+        self.push(0x300, 0x100, 0x200, 0x150)  # arrival order != ID order
+        self.assertEqual(
+            [r[0] for r in h.rx_view_rows(self.rx)],
+            ["0x100", "0x150", "0x200", "0x300"],
+        )
+        self.assertEqual(self.numbers(), [1, 2, 3, 4])
+
+    def test_descending_sort_keeps_the_numbers(self):
+        self.push(0x300, 0x100, 0x200)
+        self.rx.table.sortByColumn(0, Qt.SortOrder.DescendingOrder)
+        self.assertEqual(h.rx_view_rows(self.rx)[0][0], "0x300")
+        self.assertEqual(self.numbers(), [1, 2, 3])
+
+    def test_filter_leaves_no_gaps(self):
+        self.push(0x300, 0x100, 0x200, 0x150)
+        self.rx.filter_edit.setText("0x2")
+        self.assertEqual(self.numbers(), [1])
+        self.rx.filter_edit.setText("0x1")
+        self.assertEqual(self.numbers(), [1, 2])
+
+    def test_new_row_in_the_middle_renumbers(self):
+        self.push(0x100, 0x300)
+        self.push(0x200)  # sorts between the two
+        self.assertEqual(
+            [r[0] for r in h.rx_view_rows(self.rx)], ["0x100", "0x200", "0x300"]
+        )
+        self.assertEqual(self.numbers(), [1, 2, 3])
+
+    def test_horizontal_headers_unchanged(self):
+        self.assertEqual(
+            self.rx.proxy.headerData(0, Qt.Orientation.Horizontal),
+            self.rx.model.headerData(0, Qt.Orientation.Horizontal),
+        )
 
 
 class DecodedViewTests(unittest.TestCase):
