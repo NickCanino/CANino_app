@@ -163,7 +163,7 @@ Use the `Interface` selector to pick **PCAN-USB** (a PEAK adapter) or **Virtual*
 
    - a. Edit the hex bytes in the table (double-click the `Payload` cell; a payload that is not exactly DLC hex bytes is refused and the row keeps its own),
    - b. Link a Python script to a row (`Link Script`) or to every row (`Link Global Script`), or
-   - c. **With a DBC loaded**, drive one signal of a frame with a slider (`Add Slider`); a signal with a value table (enum) gets a drop-down of its named values instead of a slider.
+   - c. **With a DBC loaded**, drive one signal of a frame with a slider (`Add Slider`: pick one of the enabled rows' messages, then its signal; signals that already have a slider are greyed out); a signal with a value table (enum) gets a drop-down of its named values instead of a slider.
 5. Set each row's `Period (ms)` (double-click the cell, 1–10000 ms), then press `Start TX`. Extended IDs are shown with 8 hex digits (`0x18FF0001`, `0x00000123`), standard IDs with 3 (`0x123`).
 
 **ID format (hex / decimal).** **View → CAN ID format** switches the ID column of the TX and RX tables between hexadecimal (`0x123`, extended `0x00000123`) and decimal (`291`, extended `e-291`). The ID cell's tooltip always shows both. The choice is saved in the workspace (`id_format`). Files are not affected: the workspace `id`, the CSV, traces and the log file always write hex.
@@ -273,7 +273,7 @@ def get_payload(dlc: int, id: int) -> bytes | None:
 
 With a DBC loaded, two menu windows show decoded signals live, fed by received and transmitted frames alike:
 
-- **XMetro** — up to 4×5 draggable semicircular gauges, one DBC signal each.
+- **XMetro** — up to 4×5 draggable semicircular gauges, one DBC signal each. The window opens one gauge big and keeps its size: scroll bars appear when gauges are out of view, and a gauge dragged past the edge is scrolled into view when dropped.
 - **Signal Plot** — a scrolling time chart: pick a message and signal, press `Add`, and the value is plotted over time. Add several signals to one chart, set how many seconds of history to keep, and remove a signal from the list on the right. `Clear` empties the plotted traces and anomaly bands but keeps the selected signals; the time axis restarts at the next sample. Every received and transmitted frame of a plotted signal is drawn at its own time, so even a one-frame spike shows up; at high frame rates each pixel column draws the first, lowest, highest and last value it holds. Frames CANino sends and frames it receives from another node are separate lines in the signal's colour: `<signal> @ <ID> · TX` (thick) and `· RX` (thin, lighter), each appearing with its first frame, so an ID that is both sent and received shows two curves instead of one line jumping between them. Click a legend entry to hide or show that line (a hidden entry is struck out); the Y axis fits the visible lines. Received frames carry the adapter's hardware time, which runs a few tens of ms ahead of the PC clock, so the RX curve sits slightly right of the TX one. Frames that a TX payload script labels as anomalous (see *Payload Scripts*) are highlighted: each run of equally labelled frames gets a red band from its first to its last labelled frame, a red line at the onset and the label at the top (with the frame ID when several frames are plotted).
 
 Both follow `Load` / `Load DBC`: changing the DBC updates their available signals.

@@ -3,6 +3,22 @@
 All notable changes to CANino App. Versions from 1.4.0 on are PySide6 builds;
 1.3.x and earlier were PyQt6.
 
+## 1.7.4 — Window tweaks
+
+Changed
+- **Add Slider** is one dialog: pick the message, then one of its signals.
+  The Signal list is enabled once a message is picked and refilled when the
+  message changes; OK needs both. Messages are sorted by ID (standard first);
+  signals that already have a slider are greyed out.
+- **XMetro** opens as big as one gauge. Adding gauges no longer needs a
+  bigger window: scroll bars appear when a gauge is out of view (there are no
+  scroll bars until then). A gauge dragged past the window edge is scrolled
+  into view when dropped.
+
+Fixed
+- **RX row numbers** count 1, 2, 3… from the top whatever the sort or
+  filter; they used to follow the rows in arrival order.
+
 ## 1.7.3 — App tweaks
 
 Added
