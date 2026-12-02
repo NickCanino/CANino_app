@@ -28,11 +28,13 @@ from PySide6.QtWidgets import (
     QLabel,
     QGroupBox,
     QMessageBox,
-    QInputDialog,
     QStyle,
     QSlider,
     QComboBox,
     QScrollArea,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
 )
 from PySide6.QtCore import Qt
 
@@ -46,6 +48,94 @@ from src.utils import format_can_id
 
 # Slider positions; QSlider ranges are int32, 32/64-bit raw ranges are not
 SLIDER_MAX_STEPS = 10000
+
+
+class AddSliderDialog(QDialog):
+    """Message and signal of a new slider, in one form (TODO 14.8).
+
+    The Signal list is disabled until a message is picked and is refilled
+    whenever the message changes; nothing is preselected in either list, and
+    OK needs both. Messages are sorted by ID (standard first, like the
+    tables); signals that already have a slider (`taken`, of
+    (message name, signal name)) are listed greyed out.
+    """
+
+    def __init__(self, parent, messages, taken=()):
+        super().__init__(parent)
+        self.setWindowTitle("Add Slider")
+        self.messages = sorted(
+            messages, key=lambda m: (bool(m.is_extended_frame), m.frame_id)
+        )
+        self.taken = set(taken)
+
+        self.cb_message = QComboBox()
+        self.cb_message.setPlaceholderText("Select a message")
+        self.cb_message.setToolTip("DBC message of an enabled TX row.")
+        for m in self.messages:
+            self.cb_message.addItem(
+                f"{m.name} ({format_can_id(m.frame_id, m.is_extended_frame)})"
+            )
+        self.cb_message.setCurrentIndex(-1)
+
+        self.cb_signal = QComboBox()
+        self.cb_signal.setPlaceholderText("Select a message first")
+        self.cb_signal.setToolTip("Signal the slider drives.")
+        self.cb_signal.setEnabled(False)
+
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+        form = QFormLayout(self)
+        form.addRow("Message:", self.cb_message)
+        form.addRow("Signal:", self.cb_signal)
+        form.addRow(self.buttons)
+        self.setMinimumWidth(360)
+
+        self.cb_message.currentIndexChanged.connect(self._fill_signals)
+        self.cb_signal.currentIndexChanged.connect(self._update_ok)
+        self._update_ok()
+
+    def current_message(self):
+        i = self.cb_message.currentIndex()
+        return self.messages[i] if 0 <= i < len(self.messages) else None
+
+    def _fill_signals(self, *_):
+        msg = self.current_message()
+        self.cb_signal.blockSignals(True)
+        self.cb_signal.clear()
+        if msg is not None:
+            items = self.cb_signal.model()
+            for i, sig in enumerate(msg.signals):
+                taken = (msg.name, sig.name) in self.taken
+                self.cb_signal.addItem(
+                    f"{sig.name} (slider exists)" if taken else sig.name
+                )
+                if taken:
+                    items.item(i).setEnabled(False)
+        self.cb_signal.setCurrentIndex(-1)
+        self.cb_signal.setPlaceholderText(
+            "Select a signal" if msg is not None else "Select a message first"
+        )
+        self.cb_signal.setEnabled(msg is not None)
+        self.cb_signal.blockSignals(False)
+        self._update_ok()
+
+    def selection(self):
+        """(message, signal) picked, or None."""
+        msg = self.current_message()
+        i = self.cb_signal.currentIndex()
+        if msg is None or not 0 <= i < len(msg.signals):
+            return None
+        if (msg.name, msg.signals[i].name) in self.taken:
+            return None
+        return msg, msg.signals[i]
+
+    def _update_ok(self, *_):
+        ok = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok.setEnabled(self.selection() is not None)
 
 
 class SliderPanelMixin:
@@ -111,29 +201,11 @@ class SliderPanelMixin:
             )
             return
 
-        labels = [
-            f"{m.name} ({format_can_id(m.frame_id, m.is_extended_frame)})" for m in msgs
-        ]
-        label, ok = QInputDialog.getItem(
-            self, "Select Message", "Message:", labels, 0, False
-        )
-        if not ok:
+        # One dialog: message, then its signal (TODO 14.8)
+        dlg = AddSliderDialog(self, msgs, self.added_sliders)
+        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.selection() is None:
             return
-        msg = msgs[labels.index(label)]
-        sig_names = [sig.name for sig in msg.signals]
-        sig_name, ok = QInputDialog.getItem(
-            self, "Select Signal", "Signal:", sig_names, 0, False
-        )
-        if not ok:
-            return
-        sig = msg.signals[sig_names.index(sig_name)]
-        if (msg.name, sig.name) in self.added_sliders:
-            QMessageBox.warning(
-                self,
-                "Slider already exists",
-                f"Slider already exists for {msg.name} → {sig.name}",
-            )
-            return
+        msg, sig = dlg.selection()
 
         # Start from the value the row is sending now: no jump on the bus
         entry = self._find_entry(msg.frame_id, msg.is_extended_frame)

@@ -9,7 +9,7 @@ import unittest
 import qt_harness as h  # noqa: F401  (must come before src imports)
 
 import cantools  # noqa: E402
-from PySide6.QtWidgets import QInputDialog, QLabel  # noqa: E402
+from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel  # noqa: E402
 
 import src.can_interface as ci  # noqa: E402
 import src.gui as gui  # noqa: E402
@@ -191,6 +191,96 @@ class WorkspaceTests(Base):
 
 
 class AddSliderDialogTests(Base):
+    """14.8: one dialog - message, then its signal."""
+
+    def dialog(self, taken=()):
+        msgs = [m for m in self.mw.dbc.messages if m.signals]
+        return slider_panel.AddSliderDialog(None, msgs, taken)
+
+    def pick(self, dlg, msg_label, sig_name=None):
+        dlg.cb_message.setCurrentIndex(dlg.cb_message.findText(msg_label))
+        if sig_name is not None:
+            dlg.cb_signal.setCurrentIndex(dlg.cb_signal.findText(sig_name))
+
+    def ok_enabled(self, dlg):
+        return dlg.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled()
+
+    def run_add_slider(self, msg_label, sig_name, accept=True):
+        offered = []
+
+        def fake_exec(dlg):
+            offered.extend(
+                dlg.cb_message.itemText(i) for i in range(dlg.cb_message.count())
+            )
+            if msg_label is not None:
+                self.pick(dlg, msg_label, sig_name)
+            return QDialog.DialogCode.Accepted if accept else 0
+
+        orig = slider_panel.AddSliderDialog.exec
+        slider_panel.AddSliderDialog.exec = fake_exec
+        try:
+            self.mw.add_slider()
+        finally:
+            slider_panel.AddSliderDialog.exec = orig
+        return offered
+
+    def test_starts_with_only_the_message_selectable(self):
+        dlg = self.dialog()
+        try:
+            self.assertEqual(dlg.cb_message.currentIndex(), -1)
+            self.assertTrue(dlg.cb_message.isEnabled())
+            self.assertFalse(dlg.cb_signal.isEnabled())
+            self.assertEqual(dlg.cb_signal.count(), 0)
+            self.assertFalse(self.ok_enabled(dlg))
+        finally:
+            h.dispose(dlg)
+
+    def test_signal_list_follows_the_message(self):
+        dlg = self.dialog()
+        try:
+            self.pick(dlg, "MSG_B (0x200)")
+            self.assertTrue(dlg.cb_signal.isEnabled())
+            self.assertEqual(dlg.cb_signal.currentIndex(), -1)  # nothing preselected
+            self.assertFalse(self.ok_enabled(dlg))
+            names = [dlg.cb_signal.itemText(i) for i in range(dlg.cb_signal.count())]
+            self.assertEqual(names, ["SIG_K", "SIG_L"])
+            dlg.cb_signal.setCurrentIndex(1)
+            self.assertTrue(self.ok_enabled(dlg))
+            self.pick(dlg, "MSG_A (0x100)")  # change before OK: list refilled
+            names = [dlg.cb_signal.itemText(i) for i in range(dlg.cb_signal.count())]
+            self.assertEqual(names, ["SIG_X", "SIG_BIG", "SIG_MOT"])
+            self.assertEqual(dlg.cb_signal.currentIndex(), -1)
+            self.assertFalse(self.ok_enabled(dlg))
+            self.pick(dlg, "MSG_A (0x100)", "SIG_MOT")
+            msg, sig = dlg.selection()
+            self.assertEqual((msg.name, sig.name), ("MSG_A", "SIG_MOT"))
+        finally:
+            h.dispose(dlg)
+
+    def test_messages_sorted_by_id_standard_first(self):
+        dlg = self.dialog()
+        try:
+            labels = [dlg.cb_message.itemText(i) for i in range(dlg.cb_message.count())]
+            self.assertEqual(
+                labels, ["MSG_A (0x100)", "MSG_B (0x200)", "EXT_A (0x00000100)"]
+            )
+        finally:
+            h.dispose(dlg)
+
+    def test_signal_with_a_slider_is_greyed_out(self):
+        dlg = self.dialog(taken={("MSG_B", "SIG_K")})
+        try:
+            self.pick(dlg, "MSG_B (0x200)")
+            items = dlg.cb_signal.model()
+            self.assertFalse(items.item(0).isEnabled())
+            self.assertIn("slider exists", dlg.cb_signal.itemText(0))
+            self.assertTrue(items.item(1).isEnabled())
+            dlg.cb_signal.setCurrentIndex(0)  # forced: still not accepted
+            self.assertIsNone(dlg.selection())
+            self.assertFalse(self.ok_enabled(dlg))
+        finally:
+            h.dispose(dlg)
+
     def test_add_slider_starts_from_the_current_payload(self):
         """4.9: Add Slider picks message + signal and starts at the value being sent."""
         h.tx_edit(
@@ -199,32 +289,23 @@ class AddSliderDialogTests(Base):
             tx_model.TX_COL_6_payload,
             "05 2A 00 00 00 00 00 00",
         )
-        answers = iter(["MSG_B (0x200)", "SIG_L"])
-        orig = QInputDialog.getItem
-        QInputDialog.getItem = staticmethod(lambda *a, **k: (next(answers), True))
-        try:
-            self.mw.add_slider()
-        finally:
-            QInputDialog.getItem = orig
+        self.run_add_slider("MSG_B (0x200)", "SIG_L")
         (w,) = self.mw.slider_widgets
         self.assertEqual(
             (w.msg_name, w.signal.name, w.value()), ("MSG_B", "SIG_L", 0x2A)
         )
 
+    def test_cancel_adds_nothing(self):
+        self.run_add_slider("MSG_B (0x200)", "SIG_L", accept=False)
+        self.assertEqual(self.mw.slider_widgets, [])
+
+    def test_ok_without_a_signal_adds_nothing(self):
+        self.run_add_slider("MSG_B (0x200)", None)
+        self.assertEqual(self.mw.slider_widgets, [])
+
     def test_messages_offered_with_their_id_format(self):
         """4.11: std and ext 0x100 are both offered, told apart by the ID."""
-        offered = []
-
-        def get_item(parent, title, label, items, *a, **k):
-            offered.extend(items)
-            return "", False
-
-        orig = QInputDialog.getItem
-        QInputDialog.getItem = staticmethod(get_item)
-        try:
-            self.mw.add_slider()
-        finally:
-            QInputDialog.getItem = orig
+        offered = self.run_add_slider(None, None, accept=False)
         self.assertIn("MSG_A (0x100)", offered)
         self.assertIn("EXT_A (0x00000100)", offered)
 
