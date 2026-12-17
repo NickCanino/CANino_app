@@ -86,7 +86,7 @@ CANino App is a Windows desktop application (Python + Qt) to transmit, receive a
    pyinstaller CANinoApp_exe_setup.spec
    ```
 
-The spec bundles `VERSION`, the figures, `tools/arduino-cli.exe` and the payload-script templates tracked in git. Untracked files in `resources/script_templates/` are never shipped. Qt parts CANino does not use (software OpenGL, QML/Quick, PDF, network, virtual keyboard) are left out, which takes the exe from about 70 MB to 47 MB.
+The spec bundles `VERSION`, the figures, `tools/arduino-cli.exe` and the payload-script templates tracked in git. Untracked files in `resources/script_templates/` are never shipped. Qt parts CANino does not use (software OpenGL, QML/Quick, PDF, network, virtual keyboard) are left out, which takes the exe from about 70 MB to 51 MB.
 
 **Folder build.** With `CANINO_ONEDIR=1` (PowerShell: `$env:CANINO_ONEDIR = "1"`) the spec builds a folder, `dist/CANinoApp_vX.Y.Z_hHASH/`, holding the exe and its `_internal/` files. It starts in about 0.7 s instead of about 2 s and unpacks nothing to `%TEMP%`; distribute the whole folder (for example zipped).
 
@@ -119,7 +119,6 @@ CANino_app/
 └── resources/
     ├── figures/
     ├── script_templates/       payload-script templates
-    ├── tmp/                    replay files for the read-from-file templates
     ├── dbc_files/
     ├── csv_logs/
     └── workspace_config_files/
@@ -205,18 +204,18 @@ Standard and extended frames with the same number are separate rows. Error frame
 
 **Filter.** The `Filter` box above the table hides rows that do not match: a substring of the ID as shown (hex or decimal view), DBC name or payload, or an `id/mask` (e.g. `0x100/0x700` keeps IDs whose masked value is `0x100`). Like in `Add ID`, `0x` = hex and digits only = decimal: `256/1792` is the same filter, and `100/700` is decimal (until 1.7.2 it was hex). Filtering only changes the view — the trace, the CSV and the statistics still see every frame.
 
-**Decoded signals.** When a DBC is loaded, selecting a row shows its DBC signals (name, value, unit, enum text) in the panel below the table, decoded from the row's latest payload and updated live while frames arrive.
+**Decoded signals.** When a DBC is loaded, selecting a row shows its DBC signals (name, value, unit, enum text) in the `DBC Decoded Signals (RX)` side panel (**View → DBC Decoded Signals panel (RX)** shows or hides it), decoded from the row's latest payload and updated live while frames arrive.
 
 ## Bus Status
 
-While connected, the top bar shows the controller state: `OK`, `error warning`, `error passive`, `BUS-OFF` or `TX queue full`. CANino stops the transmission (as if `Stop TX` were pressed) and shows a message when:
+While connected, the status bar at the bottom of the window shows the controller state: `OK`, `error warning`, `error passive`, `BUS-OFF` or `TX queue full`. CANino stops the transmission (as if `Stop TX` were pressed) and shows a message when:
 
 - the bus is off or the transmit queue is full, at once, or
 - the controller stays in error warning or error passive for 2 seconds while transmitting.
 
 The usual cause is that nothing acknowledges the frames: wrong baudrate, missing termination, or no other active node on the bus.
 
-The top bar also shows `BusLoad: x.x% | N fr/s`: the share of the last second the bus was busy, and the number of frames seen on the wire per second (received plus CANino's own, split in the tooltip). The error-frame count is in the bus-state tooltip.
+The status bar also shows `BusLoad: x.x% [N fr/s]`: the share of the last second the bus was busy, and the number of frames seen on the wire per second (received plus CANino's own, split in the tooltip). The error-frame count is in the bus-state tooltip.
 
 # Payloads
 
@@ -259,15 +258,11 @@ def get_payload(dlc: int, id: int) -> bytes | None:
 
 | Template | Payload |
 |---|---|
-| `TPS_constant_0`, `GLO_TPS_constant` | all bytes `0x00` |
-| `TPS_blink` | all bytes `0xFF`, byte 0 toggling every 10 frames |
 | `TPS_sawtooth`, `GLO_TPS_sawtooth` | last byte counts 1…255, 0, 1… |
 | `TPS_random`, `GLO_TPS_random` | random bytes, attack marker in byte 1 |
-| `TPS_read_from_file`, `GLO_TPS_read_from_file` | replays a recorded payload sequence per ID, attack marker in byte 1 |
+| `TPS_sine` | a sine on one DBC signal (set `DBC_SIGNAL_SPEC`, `AMPL`, `FREQ` at the top), centred in the signal's range; every other bit stays 0 |
 
-**Attack marker.** The random and read-from-file templates set byte 1 of every frame to `0xA7`, to label injected frames. Frames with DLC 1 carry no marker. Set `ATTACK_MARKER = None` at the top of the template to send the bytes unmarked, for example for an exact replay of a benign sequence.
-
-**Replay files.** The read-from-file templates read `payload_sequence_ID_<hex ID>.csv` (e.g. `payload_sequence_ID_130.csv`) from the `tmp` folder next to the templates' folder (`resources/tmp`), whatever the working directory. Format: a header `Index,B7,B6,B5,B4,B3,B2,B1,B0`, then one frame per row, last column = byte 0. Bytes are **decimal** (0–255); write `0x..` for hex. The sequence repeats when it ends. An ID without a file gets its manual payload.
+**Attack marker.** The random templates set byte 1 of every frame to `0xA7`, to label injected frames. Frames with DLC 1 carry no marker. Set `ATTACK_MARKER = None` at the top of the template to send the bytes unmarked.
 
 # Signal Views
 
