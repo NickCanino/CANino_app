@@ -52,3 +52,6 @@ PLAN.md
 # Local RX logs / traces
 resources/csv_logs/
 resources/dbc_files/
+
+# OneDrive / Explorer folder settings
+desktop.ini
