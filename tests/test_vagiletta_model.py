@@ -38,6 +38,7 @@ from src.vagiletta_model import (
     resolve,
     serial_is_unique,
     short_serial,
+    sketch_issue,
     sketch_path,
     valid_sketch_name,
     visible_boards,
@@ -183,6 +184,17 @@ class SketchTests(unittest.TestCase):
         reason = check_sketch(make_sketch(self.root, "folder", "other.ino"))
         self.assertIn("rename the folder 'folder' to 'other'", reason)
         self.assertIn("'folder.ino'", reason)
+
+    def test_short_reasons_for_the_boxes(self):
+        missing = os.path.join(self.root, "Gone", "Gone.ino")
+        misnamed = make_sketch(self.root, "folder", "other.ino")
+        self.assertEqual(sketch_issue(missing)[0], "Sketch not found.")
+        self.assertEqual(sketch_issue(misnamed)[0], "File and folder names differ.")
+        self.assertEqual(sketch_issue("x/y.txt")[0], "Not a .ino file.")
+        self.assertIsNone(sketch_issue(make_sketch(self.root, "Fine")))
+        self.assertEqual(
+            ecu_state(Ecu("ECU-A", ino_path=missing), [])[1], "Sketch not found."
+        )
 
     def test_case_counts(self):
         # arduino-cli 1.3.0 refused CaseT/caset.ino on Windows (2026-12-17)

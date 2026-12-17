@@ -87,28 +87,39 @@ def sketch_path(parent, name) -> str:
     return os.path.join(parent, name, name + SKETCH_EXT)
 
 
-def check_sketch(path):
-    """None if `path` is the main file of a sketch arduino-cli can build, else why not.
+def sketch_issue(path):
+    """None if `path` is the main file of a sketch arduino-cli can build, else
+    (short reason for an ECU box, full explanation).
 
     An Arduino sketch is a folder whose main file has the folder's name, case
     included: arduino-cli refuses `CaseT/caset.ino` even on Windows.
     """
     if not path:
-        return "No sketch linked."
+        return "No sketch linked.", "No sketch linked."
     folder, filename = os.path.split(os.path.normpath(path))
     stem, ext = os.path.splitext(filename)
     if ext != SKETCH_EXT:
-        return f"{filename} is not an Arduino sketch ({SKETCH_EXT} file)."
+        return (
+            f"Not a {SKETCH_EXT} file.",
+            f"{filename} is not an Arduino sketch ({SKETCH_EXT} file).",
+        )
     if not os.path.isfile(path):
-        return f"Sketch not found: {path}"
+        return "Sketch not found.", f"Sketch not found: {path}"
     folder_name = os.path.basename(folder)
     if stem != folder_name:
         return (
+            "File and folder names differ.",
             "The main file of an Arduino sketch must have its folder's name, "
             f"case included: rename the folder '{folder_name}' to '{stem}', "
-            f"or the file to '{folder_name}{SKETCH_EXT}'."
+            f"or the file to '{folder_name}{SKETCH_EXT}'.",
         )
     return None
+
+
+def check_sketch(path):
+    """None if the sketch is usable, else the full reason (for messages)."""
+    issue = sketch_issue(path)
+    return issue[1] if issue else None
 
 
 # --- boards -------------------------------------------------------------------
@@ -442,15 +453,16 @@ class EcuState(enum.Enum):
 
 
 def ecu_state(ecu, boards):
-    """(EcuState, text for the box, the connected board or None).
+    """(EcuState, short text for the box, the connected board or None).
 
     The sketch is checked first: Verify needs only the sketch, Flash both.
+    The full sketch reason is check_sketch(ecu.ino_path).
     """
-    problem = check_sketch(ecu.ino_path)
+    issue = sketch_issue(ecu.ino_path)
     if not ecu.ino_path:
-        state = (EcuState.NO_SKETCH, problem)
-    elif problem:
-        state = (EcuState.BAD_SKETCH, problem)
+        state = (EcuState.NO_SKETCH, issue[0])
+    elif issue:
+        state = (EcuState.BAD_SKETCH, issue[0])
     else:
         state = None
     board = resolve(ecu.board, boards)

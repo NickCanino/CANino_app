@@ -138,6 +138,7 @@ class MainWindow(TxPanelMixin, SliderPanelMixin, WorkspaceMixin, QMainWindow):
         self._loading = False  # True while load_config rebuilds the workspace
         self.id_format = "hex"  # View -> CAN ID format, saved in the workspace
         self.ecus = []  # VAGILETTA ECUs (vagiletta_model.Ecu), A to Z (TODO 8.13)
+        self.vagiletta_window = None  # one at a time; a view of self.ecus (8.14)
 
         # --- MENU ---
         menubar = QMenuBar(self)
@@ -502,6 +503,9 @@ class MainWindow(TxPanelMixin, SliderPanelMixin, WorkspaceMixin, QMainWindow):
         `self.ecus` is the model, kept A to Z; the VAGILETTA window only shows it.
         """
         self.ecus = sorted(ecus, key=lambda ecu: ecu.name)
+        window = self.vagiletta_window
+        if window is not None and shiboken6.isValid(window):
+            window.refresh()
 
     def open_log_folder(self):
         """Logs live in the user's app data now, not next to the exe (TODO 9.3)."""
@@ -539,8 +543,21 @@ class MainWindow(TxPanelMixin, SliderPanelMixin, WorkspaceMixin, QMainWindow):
         )
 
     def open_vagiletta_window(self):
-        dlg = VagilettaWindow(self)
-        dlg.exec()
+        """One VAGILETTA window, not modal: a second click raises it (TODO 8.14)."""
+        window = self.vagiletta_window
+        if window is not None and shiboken6.isValid(window):
+            window.showNormal()
+            window.raise_()
+            window.activateWindow()
+            return
+        window = VagilettaWindow(self)
+        window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        window.destroyed.connect(self._forget_vagiletta)
+        self.vagiletta_window = window
+        window.show()
+
+    def _forget_vagiletta(self, *_):
+        self.vagiletta_window = None
 
     def refresh_bus_list(self):
         self.cb_bus_tx.clear()
@@ -832,6 +849,10 @@ class MainWindow(TxPanelMixin, SliderPanelMixin, WorkspaceMixin, QMainWindow):
                 window.close()
         self.xmetro_windows.clear()
         self.signal_plot_windows.clear()
+        if self.vagiletta_window is not None and shiboken6.isValid(
+            self.vagiletta_window
+        ):
+            self.vagiletta_window.close()
         super().closeEvent(event)
 
     def open_xmetro_window(self):

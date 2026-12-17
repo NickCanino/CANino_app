@@ -18,486 +18,465 @@
 #  limitations under the License.
 # -----------------------------------------------------------------------------
 
+"""VAGILETTA: ECU-A ... ECU-Z, each with its Arduino sketch and board (1.8.0).
+
+The ECUs are part of the workspace: they live in `MainWindow.ecus` and this
+window only shows and edits them, so closing it loses nothing and Save works
+with it closed. Each edit goes through `MainWindow.set_ecus` (which refreshes
+the window) and marks the workspace unsaved. Design: PLAN.md section 20.
+"""
+
+import os
+from dataclasses import replace
+
+from PySide6.QtCore import QStandardPaths, Qt, QTimer
+from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
-    QDialog,
+    QFileDialog,
+    QFrame,
     QGridLayout,
-    QComboBox,
-    QPushButton,
-    QLabel,
-    QVBoxLayout,
     QHBoxLayout,
-    QCheckBox,
+    QLabel,
+    QMenu,
     QMessageBox,
+    QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStyle,
-    QGroupBox,
-    QProgressDialog,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
 )
-from PySide6.QtGui import QPixmap, QImage, QIcon
-from PySide6.QtCore import Qt, QThread, Signal, QObject
-import hashlib
-import json
-import os
-import subprocess
-import tempfile
-import threading
-from pathlib import Path
+
+from src import arduino_cli
 from src.exceptions_logger import log_exception
 from src.utils import resource_path
+from src.vagiletta_model import (
+    CLEAN_SKETCH,
+    MAX_ECUS,
+    SKETCH_EXT,
+    SKETCH_NAME_MAX,
+    Ecu,
+    EcuState,
+    check_sketch,
+    ecu_state,
+    next_ecu_name,
+    sketch_path,
+    valid_sketch_name,
+)
 
-
-# Absolute and normalised: CreateProcess rejects "tools/arduino-cli.exe"
-ARDUINO_CLI = os.path.normpath(resource_path("tools/arduino-cli.exe"))
+TITLE = "VAGILETTA"
 INO_IMG_PATH = resource_path("resources/figures/arduino_uno.png")
 APP_LOGO_PATH = resource_path("resources/figures/app_logo.ico")
-FQBN = "arduino:avr:uno"
-CORE = "arduino:avr"
-# The windowed exe opened a console window for every arduino-cli call (TODO 8.7)
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+COLUMNS = 4
+BOX_WIDTH = 270
+IMG_PX = 90
+STATE_COLOURS = {
+    EcuState.READY: "#2e7d32",
+    EcuState.NO_SKETCH: "#757575",
+    EcuState.NO_BOARD: "#757575",
+    EcuState.NOT_CONNECTED: "#ef6c00",
+    EcuState.BAD_SKETCH: "#c62828",
+    EcuState.WRONG_BOARD: "#c62828",
+}
+OK_COLOUR = "#2e7d32"
+BAD_COLOUR = "#c62828"
+NONE_COLOUR = "#757575"
+SKETCH_NAME_RULE = (
+    "A sketch name starts with a letter, a digit or '_', may then also hold "
+    f"'-' and '.', does not end with '.', and has at most {SKETCH_NAME_MAX} "
+    "characters."
+)
 
 
-def build_dir() -> Path:
-    """Sketch cache in the user's local app data, not in the CWD (TODO 8.8).
-
-    ./arduino_build sat inside the OneDrive repo, whose sync locked it
-    (PermissionError in the field logs).
-    """
-    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
-    return Path(base) / "CANinoApp" / "arduino_build"
-
-
-def get_params_hash(params: dict) -> str:
-    s = "_".join(f"{k}={v}" for k, v in sorted(params.items()))
-    return hashlib.md5(s.encode()).hexdigest()
-
-
-def prepare_project(params: dict) -> Path:
-    h = get_params_hash(params)
-    target_dir = build_dir() / h
-    sketch_file = target_dir / f"{h}.ino"
-
-    if sketch_file.exists():
-        return target_dir
-
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    # Placeholder firmware (TODO 8.2 / 8.10)
-    template = """
-    int SPEED = {speed};
-    const char* MODE = "{mode}";
-    void setup() {{
-        Serial.begin(9600);
-    }}
-    void loop() {{
-        Serial.print("Speed: ");
-        Serial.println(SPEED);
-        delay(1000);
-    }}
-    """
-
-    sketch_file.write_text(template.format(**params))
-    return target_dir
-
-
-def run_cli(args, timeout=60):
-    """Run arduino-cli without a console window; returns CompletedProcess."""
-    return subprocess.run(
-        [ARDUINO_CLI, *args],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        creationflags=NO_WINDOW,
+def greyed(pixmap):
+    return QPixmap.fromImage(
+        pixmap.toImage().convertToFormat(QImage.Format.Format_Grayscale8)
     )
 
 
-def parse_board_list(text: str, show_unidentified: bool = False) -> list:
-    """[(port, label)] from `board list --format json` (TODO 8.4).
+class EcuBox(QFrame):
+    """One ECU: picture, sketch, buttons, state. Shows an Ecu; edits go to the window."""
 
-    Only serial ports recognised as an Arduino Uno; serial ports with no
-    recognised board (CH340 clones, but also Bluetooth COM ports) only when
-    asked. The text output was parsed before - it is localised ("Porta",
-    "Sconosciuto") and listed every serial port.
-    """
-    data = json.loads(text or "{}")
-    # arduino-cli >= 1.0: {"detected_ports": [...]}; older versions: a bare list
-    entries = data.get("detected_ports") or [] if isinstance(data, dict) else data
-    ports = []
-    for entry in entries:
-        port = entry.get("port") or {}
-        address = port.get("address")
-        if not address or port.get("protocol") != "serial":
-            continue
-        boards = entry.get("matching_boards") or entry.get("boards") or []
-        uno = next((b for b in boards if b.get("fqbn") == FQBN), None)
-        if uno is not None:
-            ports.append((address, f"{address} - {uno.get('name') or 'Arduino Uno'}"))
-        elif not boards and show_unidentified:
-            ports.append((address, f"{address} - unidentified"))
-    return ports
-
-
-def core_installed(text: str) -> bool:
-    """True if `core list --format json` lists arduino:avr as installed (TODO 8.6)."""
-    data = json.loads(text or "{}")
-    platforms = data.get("platforms") or [] if isinstance(data, dict) else data
-    return any(
-        p.get("id") == CORE and (p.get("installed_version") or p.get("installed"))
-        for p in platforms
-    )
-
-
-class PortScanWorker(QObject):
-    """`board list` takes ~1.4 s: run it off the GUI thread (TODO 8.3)."""
-
-    done = Signal(str, str)  # raw JSON, error text
-
-    def run(self):
-        try:
-            res = run_cli(["board", "list", "--format", "json"], timeout=30)
-            if res.returncode != 0:
-                self.done.emit(
-                    "", res.stderr.strip() or "arduino-cli board list failed"
-                )
-            else:
-                self.done.emit(res.stdout, "")
-        except Exception as e:
-            log_exception(e)
-            self.done.emit("", str(e))
-
-
-class FlashWorker(QObject):
-    progress = Signal(int, str)
-    finished = Signal(bool, str)
-
-    def __init__(self, port, params):
+    def __init__(self, vag, name):
         super().__init__()
-        self.port = port
-        self.params = params
-        self._proc = None
-        self._lock = threading.Lock()
-        self.cancelled = False
+        self.vag = vag  # not self.window: that is QWidget.window()
+        self.name = name
+        self.setObjectName("EcuBox")
+        self.setFixedWidth(BOX_WIDTH)
+        self.setStyleSheet("#EcuBox { border: 2px solid #2196F3; border-radius: 8px; }")
+        layout = QVBoxLayout(self)
 
-    def cancel(self):
-        """Called from the GUI thread: kill the running arduino-cli (TODO 8.5)."""
-        with self._lock:
-            self.cancelled = True
-            if self._proc is not None and self._proc.poll() is None:
-                self._proc.kill()
+        header = QHBoxLayout()
+        self.lbl_name = QLabel(name)
+        self.lbl_name.setStyleSheet("font-weight: bold; font-size: 11pt;")
+        self.btn_remove = QToolButton()
+        self.btn_remove.setText("✕")
+        self.btn_remove.setAutoRaise(True)
+        self.btn_remove.setToolTip(f"Remove {name} (no file is deleted).")
+        self.btn_remove.clicked.connect(lambda: vag.remove_ecu(name))
+        header.addWidget(self.lbl_name)
+        header.addStretch(1)
+        header.addWidget(self.btn_remove)
+        layout.addLayout(header)
 
-    def _run(self, args):
-        """One arduino-cli step; None if cancelled, else (returncode, output)."""
-        with self._lock:
-            if self.cancelled:
-                return None
-            self._proc = subprocess.Popen(
-                [ARDUINO_CLI, *args],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                creationflags=NO_WINDOW,
-            )
-        out, _ = self._proc.communicate()
-        with self._lock:
-            code, self._proc = self._proc.returncode, None
-            if self.cancelled:
-                return None
-        return code, out
+        self.img = QLabel()
+        self.img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.img)
 
-    def run(self):
-        try:
-            self.progress.emit(5, "Preparing the sketch...")
-            proj = prepare_project(self.params)
+        self.lbl_sketch = QLabel()
+        self.lbl_sketch.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.lbl_sketch)
 
-            self.progress.emit(10, "Checking the Arduino AVR core...")
-            step = self._run(["core", "list", "--format", "json"])
-            if step is None:
-                return self.finished.emit(False, "Flash cancelled.")
-            if step[0] != 0 or not core_installed(step[1]):
-                # Fresh PC: compile fails without the core (TODO 8.6)
-                self.progress.emit(
-                    15, "Installing the Arduino AVR core (needs internet)..."
-                )
-                for args in (["core", "update-index"], ["core", "install", CORE]):
-                    step = self._run(args)
-                    if step is None:
-                        return self.finished.emit(False, "Flash cancelled.")
-                    if step[0] != 0:
-                        return self.finished.emit(
-                            False, f"Installing {CORE} failed:\n{step[1]}"
-                        )
+        buttons = QHBoxLayout()
+        self.btn_link = QPushButton("Link INO")
+        self.btn_link.setToolTip(f"Link an existing Arduino sketch (.ino) to {name}.")
+        self.btn_link.clicked.connect(lambda: vag.link_ino(name))
+        self.btn_new = QPushButton("New INO")
+        self.btn_new.setToolTip(
+            f"Create a clean sketch for {name} in a folder you choose,\n"
+            "link it and open it in the Arduino IDE."
+        )
+        self.btn_new.clicked.connect(lambda: vag.new_ino(name))
+        self.btn_open = QPushButton("Open")
+        self.btn_open.setToolTip(f"Open {name}'s sketch in the Arduino IDE.")
+        self.btn_open.clicked.connect(lambda: vag.open_ino(name))
+        for btn in (self.btn_link, self.btn_new, self.btn_open):
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            buttons.addWidget(btn)
+        layout.addLayout(buttons)
 
-            self.progress.emit(30, "Compiling...")
-            step = self._run(["compile", "--fqbn", FQBN, str(proj)])
-            if step is None:
-                return self.finished.emit(False, "Flash cancelled.")
-            if step[0] != 0:
-                return self.finished.emit(False, f"Compilation failed:\n{step[1]}")
+        self.lbl_state = QLabel()
+        self.lbl_state.setWordWrap(True)
+        self.lbl_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.lbl_state)
 
-            self.progress.emit(70, f"Uploading to {self.port}...")
-            step = self._run(["upload", "-p", self.port, "--fqbn", FQBN, str(proj)])
-            if step is None:
-                return self.finished.emit(False, "Flash cancelled.")
-            if step[0] != 0:
-                return self.finished.emit(False, f"Upload failed:\n{step[1]}")
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._context_menu)
+        self.ecu = None
 
-            self.progress.emit(100, "Done")
-            self.finished.emit(True, f"Flashed {self.port}.")
+    def menu(self):
+        """The right-click menu (also what the tests drive)."""
+        menu = QMenu(self)
+        vag, name = self.vag, self.name
+        menu.addAction("Link INO...", lambda: vag.link_ino(name))
+        menu.addAction("New INO...", lambda: vag.new_ino(name))
+        act_open = menu.addAction("Open in Arduino IDE", lambda: vag.open_ino(name))
+        act_open.setEnabled(self.btn_open.isEnabled())
+        act_unlink = menu.addAction("Unlink sketch", lambda: vag.unlink_ino(name))
+        act_unlink.setEnabled(bool(self.ecu and self.ecu.ino_path))
+        menu.addSeparator()
+        menu.addAction(f"Remove {name}", lambda: vag.remove_ecu(name))
+        return menu
 
-        except Exception as e:
-            log_exception(e)
-            self.finished.emit(False, str(e))
+    def _context_menu(self, pos):
+        self.menu().exec(self.mapToGlobal(pos))
+
+    def show_ecu(self, ecu, boards):
+        self.ecu = ecu
+        state, text, board = ecu_state(ecu, boards)
+        self.img.setPixmap(self.vag.pixmap if board else self.vag.pixmap_grey)
+        self.img.setToolTip(
+            f"Board connected: {board.label()}" if board else "No board connected."
+        )
+
+        problem = check_sketch(ecu.ino_path)
+        if ecu.ino_path:
+            name = os.path.basename(ecu.ino_path)
+            colour = BAD_COLOUR if problem else OK_COLOUR
+            tip = ecu.ino_path + (f"\n\n{problem}" if problem else "")
+        else:
+            name, colour, tip = "(no sketch)", NONE_COLOUR, "No sketch linked."
+        metrics = self.lbl_sketch.fontMetrics()
+        self.lbl_sketch.setText(
+            metrics.elidedText(name, Qt.TextElideMode.ElideMiddle, BOX_WIDTH - 30)
+        )
+        self.lbl_sketch.setStyleSheet(f"color: {colour}; font-weight: bold;")
+        self.lbl_sketch.setToolTip(tip)
+        self.btn_open.setEnabled(bool(ecu.ino_path) and problem is None)
+
+        self.lbl_state.setText(text)
+        self.lbl_state.setStyleSheet(f"color: {STATE_COLOURS[state]};")
+        # A path has no spaces to wrap at: the box says it short, the tooltip all
+        self.lbl_state.setToolTip(problem if state is EcuState.BAD_SKETCH else text)
 
 
-class VagilettaWindow(QDialog):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("VAGILETTA")
-        main_layout = QVBoxLayout(self)
-        self.setLayout(main_layout)
-        self.setMinimumSize(900, 400)
+class VagilettaWindow(QWidget):
+    """The ECU editor: Add ECU, one box per ECU (A to Z, 4 per row)."""
+
+    def __init__(self, mw):
+        super().__init__()
+        self.mw = mw
+        self.boards = []  # ConnectedBoard; the live list comes with TODO 8.16
+        self.boxes = {}  # ECU name -> EcuBox
+        self.setWindowTitle(TITLE)
         self.setWindowIcon(QIcon(APP_LOGO_PATH))
 
-        self.pixmap_scaled = QPixmap(INO_IMG_PATH).scaled(
-            100,
-            100,
+        self.pixmap = QPixmap(INO_IMG_PATH).scaled(
+            IMG_PX,
+            IMG_PX,
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
-        self.pixmap_greyed = self._get_pixmap_greyed(self.pixmap_scaled)
+        self.pixmap_grey = greyed(self.pixmap)
 
+        layout = QVBoxLayout(self)
         top = QHBoxLayout()
-        self.refresh_btn = QPushButton("Refresh")
-        self.refresh_btn.setToolTip("Scan the serial ports for Arduino Uno boards.")
-        self.refresh_btn.setIcon(
-            self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload)
+        self.btn_add = QPushButton("Add ECU")
+        self.btn_add.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogNewFolder)
         )
-        self.refresh_btn.setFixedSize(80, 30)
-        self.refresh_btn.clicked.connect(self.refresh_ports)
-        self.cb_unidentified = QCheckBox("Show unidentified serial ports")
-        self.cb_unidentified.setToolTip(
-            "Also list serial ports arduino-cli cannot identify, e.g. Uno clones\n"
-            "with a CH340 chip - and Bluetooth or other COM ports."
+        self.btn_add.clicked.connect(self.add_ecu)
+        self.lbl_count = QLabel()
+        self.btn_ide = QPushButton("Arduino IDE...")
+        self.btn_ide.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
         )
-        self.cb_unidentified.toggled.connect(self._apply_scan)
-        self.lbl_status = QLabel()
-        top.addWidget(self.refresh_btn)
-        top.addWidget(self.cb_unidentified)
-        top.addWidget(self.lbl_status, 1)
-        main_layout.addLayout(top)
-        grid = QGridLayout()
-        main_layout.addLayout(grid)
+        self.btn_ide.clicked.connect(self.choose_ide)
+        top.addWidget(self.btn_add)
+        top.addWidget(self.lbl_count)
+        top.addStretch(1)
+        top.addWidget(self.btn_ide)
+        layout.addLayout(top)
 
-        self.combos = []
-        self.arduino_imgs = []
-        self.flash_buttons = []
-        self.ports = []  # [(port, label)] from the last scan
-        self._scan_json = ""
-        self.progress_dialog = None
-        # Not self.thread: that shadowed QObject.thread() (TODO 8.7)
-        self.scan_thread = self.scan_worker = None
-        self.flash_thread = self.flash_worker = None
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        canvas = QWidget()
+        canvas_layout = QVBoxLayout(canvas)
+        self.lbl_empty = QLabel("No ECU in this workspace. Press Add ECU to add ECU-A.")
+        self.lbl_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_empty.setStyleSheet(f"color: {NONE_COLOUR};")
+        canvas_layout.addWidget(self.lbl_empty)
+        self.grid = QGridLayout()
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        canvas_layout.addLayout(self.grid)
+        canvas_layout.addStretch(1)
+        self.scroll.setWidget(canvas)
+        layout.addWidget(self.scroll, 1)
 
-        for i in range(2):
-            for j in range(4):
-                index = i * 4 + j
-                group = QGroupBox(f"Node {index + 1}")
-                group.setStyleSheet(
-                    "QGroupBox { border: 2px solid #2196F3; border-radius: 8px; margin-top: 8px; }"
-                )
-                vbox = QVBoxLayout(group)
+        self.resize(COLUMNS * (BOX_WIDTH + 12) + 60, 560)
+        self._update_ide_tooltip()
+        self.refresh()
 
-                img_label = QLabel()
-                img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                img_label.setPixmap(self.pixmap_greyed)
-                img_label.setToolTip("Grey: no port selected for this node.")
-                vbox.addWidget(img_label)
-                self.arduino_imgs.append(img_label)
+    # --- view -----------------------------------------------------------------
+    @property
+    def ecus(self):
+        return self.mw.ecus
 
-                combo = QComboBox()
-                combo.setSizePolicy(
-                    QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-                )
-                combo.setToolTip(
-                    f"Serial port of node {index + 1}; a port can serve one node only."
-                )
-                # Only re-filters the cached scan: no arduino-cli call (TODO 8.3)
-                combo.currentIndexChanged.connect(self._update_combos)
-                vbox.addWidget(combo)
-                self.combos.append(combo)
+    def find(self, name):
+        return next((ecu for ecu in self.ecus if ecu.name == name), None)
 
-                flash_btn = QPushButton("Flash")
-                flash_btn.setToolTip(
-                    f"Compile and upload node {index + 1}'s sketch to its port."
-                )
-                flash_btn.setSizePolicy(
-                    QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-                )
-                params = {
-                    "speed": 100 + index * 10,
-                    "mode": "fast" if index % 2 == 0 else "slow",
-                }
-                flash_btn.clicked.connect(
-                    lambda _=False, c=combo, p=params: self._handle_flash(c, p)
-                )
-                vbox.addWidget(flash_btn)
-                self.flash_buttons.append(flash_btn)
+    def refresh(self):
+        """Boxes follow `mw.ecus`: Load, New workspace and every edit end here."""
+        names = [ecu.name for ecu in self.ecus]
+        for name in list(self.boxes):
+            if name not in names:
+                box = self.boxes.pop(name)
+                self.grid.removeWidget(box)
+                box.hide()  # deleteLater waits for the event loop: gone from view now
+                box.deleteLater()
+        for box in self.boxes.values():
+            self.grid.removeWidget(box)
+        for i, ecu in enumerate(self.ecus):
+            box = self.boxes.get(ecu.name)
+            if box is None:
+                box = self.boxes[ecu.name] = EcuBox(self, ecu.name)
+            self.grid.addWidget(box, i // COLUMNS, i % COLUMNS)
+            box.show_ecu(ecu, self.boards)
+        count = len(self.ecus)
+        self.lbl_count.setText(f"{count} / {MAX_ECUS}")
+        self.btn_add.setEnabled(count < MAX_ECUS)
+        self.btn_add.setToolTip(
+            f"Add {next_ecu_name(names)}."
+            if count < MAX_ECUS
+            else f"All {MAX_ECUS} ECUs (ECU-A ... ECU-Z) are in use."
+        )
+        self.lbl_empty.setVisible(count == 0)
 
-                grid.addWidget(group, i, j)
+    def _update_ide_tooltip(self):
+        ide = arduino_cli.find_arduino_ide(arduino_cli.saved_ide())
+        self.btn_ide.setToolTip(
+            f"Sketches open with:\n{ide}\n\nClick to choose another Arduino IDE."
+            if ide
+            else "No Arduino IDE found: sketches open with the .ino file "
+            "association.\nClick to choose the Arduino IDE."
+        )
 
-        self._update_combos()
-        self.refresh_ports()
+    # --- edits ----------------------------------------------------------------
+    def _commit(self, ecus):
+        self.mw.set_ecus(ecus)  # refreshes this window
+        self.mw._mark_dirty()
 
-    def _get_pixmap_greyed(self, scaled_pixmap):
-        img = scaled_pixmap.toImage().convertToFormat(QImage.Format.Format_Grayscale8)
-        return QPixmap.fromImage(img)
+    def _update(self, name, **changes):
+        self._commit(
+            [replace(e, **changes) if e.name == name else e for e in self.ecus]
+        )
 
-    # --- port scan -------------------------------------------------------------
-    def refresh_ports(self):
-        """Start an asynchronous `board list`; the dialog stays responsive."""
-        if self.scan_thread is not None:
+    def add_ecu(self):
+        name = next_ecu_name(ecu.name for ecu in self.ecus)
+        if name is None:
             return
-        self.refresh_btn.setEnabled(False)
-        self.lbl_status.setText("Scanning serial ports...")
-        self.scan_thread = QThread(self)
-        self.scan_worker = PortScanWorker()
-        self.scan_worker.moveToThread(self.scan_thread)
-        self.scan_thread.started.connect(self.scan_worker.run)
-        self.scan_worker.done.connect(self._on_scan_done)
-        self.scan_worker.done.connect(self.scan_thread.quit)
-        self.scan_thread.finished.connect(self._scan_finished)
-        self.scan_thread.start()
+        self._commit(self.ecus + [Ecu(name)])
+        # The layout places the new box at the next event loop pass. `self` as
+        # the context: closed before that, Qt drops the call (else it ran on a
+        # deleted window - RuntimeError, found by test_closing_keeps_the_ecus)
+        QTimer.singleShot(0, self, lambda: self._scroll_to(name))
 
-    def _scan_finished(self):
-        # finished is emitted from inside the thread, just before it ends:
-        # deleting a QThread that still runs aborts the whole process
-        self.scan_thread.wait()
-        self.scan_thread.deleteLater()
-        self.scan_worker.deleteLater()
-        self.scan_thread = self.scan_worker = None
-        self.refresh_btn.setEnabled(self.flash_thread is None)
+    def _scroll_to(self, name):
+        box = self.boxes.get(name)
+        if box is not None:
+            self.scroll.ensureWidgetVisible(box)
 
-    def _on_scan_done(self, raw_json, error):
-        if error:
-            self._scan_json = ""
-            self.lbl_status.setText(f"Port scan failed: {error.splitlines()[0]}")
+    def remove_ecu(self, name):
+        ecu = self.find(name)
+        if ecu is None:
+            return
+        if ecu.ino_path or ecu.board:
+            answer = QMessageBox.question(
+                self,
+                TITLE,
+                f"Remove {name}? Its sketch link and board assignment are "
+                "dropped; no file is deleted.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._commit([e for e in self.ecus if e.name != name])
+
+    def unlink_ino(self, name):
+        if self.find(name) is not None:
+            self._update(name, ino_path=None)
+
+    # --- sketches -------------------------------------------------------------
+    def start_dir(self):
+        """Where the sketch dialogs open: the last folder used, the workspace's,
+        the Arduino sketchbook, Documents."""
+        last = arduino_cli.settings().value(arduino_cli.LAST_DIR_SETTING, "")
+        if last and os.path.isdir(last):
+            return last
+        if self.mw.workspace_path:
+            return os.path.dirname(self.mw.workspace_path)
+        docs = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DocumentsLocation
+        )
+        sketchbook = os.path.join(docs, "Arduino")
+        return sketchbook if os.path.isdir(sketchbook) else docs
+
+    @staticmethod
+    def _remember_dir(ino_path):
+        """The folder that holds the sketch folder: the next sketch goes beside it."""
+        arduino_cli.settings().setValue(
+            arduino_cli.LAST_DIR_SETTING, os.path.dirname(os.path.dirname(ino_path))
+        )
+
+    def link_ino(self, name):
+        ecu = self.find(name)
+        if ecu is None:
+            return
+        start = os.path.dirname(ecu.ino_path) if ecu.ino_path else self.start_dir()
+        path, _ = QFileDialog.getOpenFileName(
+            self, f"Link a sketch to {name}", start, f"Arduino sketch (*{SKETCH_EXT})"
+        )
+        if not path:
+            return
+        path = os.path.abspath(path)
+        problem = check_sketch(path)
+        if problem:
+            QMessageBox.warning(self, TITLE, f"Not linked to {name}:\n\n{problem}")
+            return
+        self._remember_dir(path)
+        if path != ecu.ino_path:
+            self._update(name, ino_path=path)
+
+    def new_ino(self, name):
+        """A clean sketch where the user says, linked and opened in the IDE.
+
+        One save dialog, like the IDE's "Save sketch as": the folder and the
+        sketch name (default: the ECU's). <folder>/<name>/<name>.ino is written
+        by CANino itself, byte for byte what `arduino-cli sketch new` writes.
+        """
+        if self.find(name) is None:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            f"New sketch for {name}: choose its folder and name",
+            os.path.join(self.start_dir(), name),
+            "Arduino sketch folder (*)",
+            "",
+            QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not path:
+            return
+        parent, sketch_name = os.path.split(os.path.abspath(path))
+        stem, ext = os.path.splitext(sketch_name)
+        if ext.lower() == SKETCH_EXT:  # NAME.ino typed, or a main file picked
+            sketch_name = stem
+            if os.path.basename(parent) == stem:  # .../NAME/NAME.ino
+                parent = os.path.dirname(parent)
+        if not valid_sketch_name(sketch_name):
+            QMessageBox.warning(
+                self,
+                TITLE,
+                f"'{sketch_name}' is not a valid sketch name.\n\n{SKETCH_NAME_RULE}",
+            )
+            return
+        target = sketch_path(parent, sketch_name)
+        if os.path.exists(target):
+            answer = QMessageBox.question(
+                self,
+                TITLE,
+                f"{target}\nalready exists. Link this sketch to {name} instead?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            problem = check_sketch(target)
+            if problem:
+                QMessageBox.warning(self, TITLE, f"Not linked to {name}:\n\n{problem}")
+                return
         else:
-            self._scan_json = raw_json
-        self._apply_scan(report=not error)
+            try:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target, "x", encoding="utf-8", newline="\n") as f:
+                    f.write(CLEAN_SKETCH)
+            except OSError as e:
+                log_exception(e)
+                QMessageBox.critical(
+                    self, TITLE, f"Cannot create the sketch:\n{target}\n\n{e}"
+                )
+                return
+        self._remember_dir(target)
+        self._update(name, ino_path=target)
+        self._open(target)
 
-    def _apply_scan(self, *_, report=True):
-        try:
-            self.ports = parse_board_list(
-                self._scan_json, self.cb_unidentified.isChecked()
-            )
-        except ValueError as e:
-            self.ports = []
-            self.lbl_status.setText(f"Unreadable arduino-cli output: {e}")
-            report = False
-        if report:
-            self.lbl_status.setText(
-                f"{len(self.ports)} port(s) found."
-                if self.ports
-                else "No Arduino Uno found."
-            )
-        self._update_combos()
-
-    def _update_combos(self, *_):
-        """Each port can be picked by one node only."""
-        labels = dict(self.ports)
-        chosen = [c.currentData() for c in self.combos]
-        for i, combo in enumerate(self.combos):
-            current = combo.currentData()
-            taken = {p for j, p in enumerate(chosen) if j != i and p}
-            combo.blockSignals(True)
-            combo.clear()
-            combo.addItem("-", None)
-            for port, label in self.ports:
-                if port not in taken:
-                    combo.addItem(label, port)
-            if current in labels and current not in taken:
-                combo.setCurrentIndex(combo.findData(current))
-            combo.setEnabled(bool(self.ports) and self.flash_thread is None)
-            combo.blockSignals(False)
-            selected = combo.currentData() is not None
-            self.arduino_imgs[i].setPixmap(
-                self.pixmap_scaled if selected else self.pixmap_greyed
-            )
-
-    # --- flashing --------------------------------------------------------------
-    def _handle_flash(self, combo, params):
-        if self.flash_thread is not None:
-            QMessageBox.warning(self, "VAGILETTA", "A flash is already running.")
+    def open_ino(self, name):
+        ecu = self.find(name)
+        if ecu is None:
             return
-        port = combo.currentData()
-        if not port:
-            QMessageBox.warning(self, "VAGILETTA", "Select a port first.")
+        problem = check_sketch(ecu.ino_path)
+        if problem:
+            QMessageBox.warning(self, TITLE, problem)
             return
+        self._open(ecu.ino_path)
 
-        self.progress_dialog = QProgressDialog(
-            "Flashing Arduino...", "Cancel", 0, 100, self
+    def _open(self, ino_path):
+        ok, info = arduino_cli.open_in_ide(ino_path)
+        if not ok:
+            QMessageBox.warning(
+                self,
+                TITLE,
+                f"{info}\n\nThe sketch is:\n{ino_path}\n\n"
+                "Use 'Arduino IDE...' to choose the IDE.",
+            )
+
+    def choose_ide(self):
+        current = arduino_cli.find_arduino_ide(arduino_cli.saved_ide())
+        start = (
+            os.path.dirname(current) if current else os.environ.get("ProgramFiles", "")
         )
-        self.progress_dialog.setWindowTitle("Flashing")
-        self.progress_dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
-        self.progress_dialog.setMinimumDuration(0)
-        self.progress_dialog.setAutoClose(False)
-        self.progress_dialog.setAutoReset(False)
-        self.progress_dialog.setValue(0)
-
-        # One flash at a time: a second Flash overwrote the running QThread (TODO 8.5)
-        self._set_busy(True)
-        self.flash_thread = QThread(self)
-        self.flash_worker = FlashWorker(port, params)
-        self.flash_worker.moveToThread(self.flash_thread)
-        self.flash_worker.progress.connect(self._on_flash_progress)
-        self.flash_worker.finished.connect(self._on_flash_finished)
-        self.flash_worker.finished.connect(self.flash_thread.quit)
-        self.flash_thread.started.connect(self.flash_worker.run)
-        self.flash_thread.finished.connect(self._flash_thread_finished)
-        # Cancel kills arduino-cli; before, it only quit the event loop (TODO 8.5)
-        # A lambda runs in the GUI thread at once; a queued call to the worker would
-        # wait for its thread, which is blocked inside run()
-        self.progress_dialog.canceled.connect(
-            lambda: self.flash_worker is not None and self.flash_worker.cancel()
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose the Arduino IDE", start, "Programs (*.exe)"
         )
-        self.flash_thread.start()
-        self.progress_dialog.show()
-
-    def _set_busy(self, busy):
-        for btn in self.flash_buttons:
-            btn.setEnabled(not busy)
-        self.refresh_btn.setEnabled(not busy and self.scan_thread is None)
-        for combo in self.combos:
-            combo.setEnabled(not busy and bool(self.ports))
-
-    def _on_flash_progress(self, value, text):
-        if self.progress_dialog is not None:
-            self.progress_dialog.setLabelText(text)
-            self.progress_dialog.setValue(value)
-
-    def _on_flash_finished(self, success, message):
-        if self.progress_dialog is not None:
-            self.progress_dialog.hide()
-        cancelled = self.flash_worker is not None and self.flash_worker.cancelled
-        if success or cancelled:
-            QMessageBox.information(self, "VAGILETTA", message)
-        else:
-            QMessageBox.critical(self, "VAGILETTA", message)
-
-    def _flash_thread_finished(self):
-        # finished is emitted from inside the thread, just before it ends:
-        # deleting a QThread that still runs aborts the whole process
-        self.flash_thread.wait()
-        self.flash_thread.deleteLater()
-        self.flash_worker.deleteLater()
-        self.flash_thread = self.flash_worker = None
-        self._set_busy(False)
-
-    def done(self, result):
-        """Closing while flashing kills arduino-cli and waits for the thread."""
-        if self.flash_worker is not None:
-            self.flash_worker.cancel()
-        for thread in (self.flash_thread, self.scan_thread):
-            if thread is not None:
-                thread.quit()
-                thread.wait(5000)
-        super().done(result)
+        if path:
+            arduino_cli.save_ide(os.path.abspath(path))
+            self._update_ide_tooltip()
