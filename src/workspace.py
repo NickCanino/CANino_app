@@ -32,6 +32,12 @@ with only an index into a recomputed range (value_index).
 
 Version 3 (1.7): each signal gains "rtr" (remote frame). Missing in v1/v2 files
 means a normal data frame.
+
+Version 4 (1.8): "vagiletta": {"ecus": [...]} - the VAGILETTA ECUs (TODO 8.13):
+name ECU-A..ECU-Z, linked sketch "ino" (relative like scripts), "fqbn", assigned
+"board" (serial / port / vid / pid / name, or null). Missing in v1-v3 files: no
+ECUs. Bumped (not an optional key like "id_format") so that 1.7.x refuses the
+file instead of loading it and saving the ECUs away.
 """
 
 from PySide6.QtGui import QAction
@@ -48,10 +54,11 @@ from src.dbc_loader import load_dbc
 from src.exceptions_logger import log_exception, __version__
 from src.tx_model import CAN_MAX_STD_ID, CAN_MAX_EXT_ID
 from src.utils import ID_FORMATS
+from src.vagiletta_model import DEFAULT_FQBN, BoardRef, Ecu, check_sketch, is_ecu_name
 
 RECENT_MAX = 8
 WORKSPACE_FORMAT = "canino-workspace"
-WORKSPACE_VERSION = 3
+WORKSPACE_VERSION = 4
 # Templates renamed in c971828 (2025-08-01): a workspace that links the old
 # name finds the new file in the same folder
 TEMPLATE_RENAMES = {
@@ -103,6 +110,12 @@ def migrate(config):
     sliders = [] if sliders is None else sliders
     if not isinstance(signals, list) or not isinstance(sliders, list):
         raise WorkspaceError("'signals' and 'sliders' must be lists")
+    vagiletta = config.get("vagiletta")
+    vagiletta = {} if vagiletta is None else vagiletta
+    ecus = vagiletta.get("ecus") if isinstance(vagiletta, dict) else None
+    ecus = [] if isinstance(vagiletta, dict) and ecus is None else ecus
+    if not isinstance(ecus, list):
+        raise WorkspaceError("'vagiletta' must hold an 'ecus' list")
 
     notes = []
     counts = {"ext": 0, "fd": 0, "paths": 0, "slider_values": 0}
@@ -132,6 +145,7 @@ def migrate(config):
         "id_format": id_format,
         "signals": [],
         "sliders": [],
+        "vagiletta": {"ecus": []},
     }
 
     seen = set()
@@ -197,6 +211,32 @@ def migrate(config):
         if meta.get("is_ext") is not None:
             slider["is_ext"] = bool(meta["is_ext"])
         out["sliders"].append(slider)
+
+    # v4 (1.8): VAGILETTA ECUs (TODO 8.13). Missing in v1-v3: none.
+    names = set()
+    for n, ecu in enumerate(ecus, 1):
+        name = ecu.get("name") if isinstance(ecu, dict) else None
+        if not is_ecu_name(name):
+            skipped.append(f"ECU {n}: name {name!r} is not ECU-A ... ECU-Z")
+            continue
+        if name in names:
+            skipped.append(f"ECU {n}: {name} appears twice")
+            continue
+        names.add(name)
+        fqbn = ecu.get("fqbn")
+        board = ecu.get("board")
+        ref = BoardRef.from_json(board)
+        if board is not None and ref is None:
+            skipped.append(f"{name}: unreadable board entry")
+        out["vagiletta"]["ecus"].append(
+            {
+                "name": name,
+                "ino": path(ecu.get("ino")),
+                "fqbn": fqbn if isinstance(fqbn, str) and fqbn else DEFAULT_FQBN,
+                "board": ref.to_json() if ref else None,
+            }
+        )
+    out["vagiletta"]["ecus"].sort(key=lambda e: e["name"])
 
     if version < WORKSPACE_VERSION:
         notes.append(
@@ -379,6 +419,12 @@ class WorkspaceMixin:
                 }
                 for widget in self.slider_widgets
             ],
+            "vagiletta": {
+                "ecus": [
+                    ecu.to_json(lambda p: self._to_workspace_path(p, base))
+                    for ecu in self.ecus
+                ]
+            },
         }
         try:
             with open(filename, "w", encoding="utf-8") as f:
@@ -408,11 +454,31 @@ class WorkspaceMixin:
         self._set_global_script(None)
         self.script_instances.clear()
         self._apply_dbc(None)
+        self.set_ecus([])
         self.btn_disable_all_ids.setText("Mute All")
         self.btn_disable_all_ids.setToolTip("Disable all CAN IDs in the TX list.")
         self.btn_disable_all_ids.setIcon(
             self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolumeMuted)
         )
+
+    def new_workspace(self):
+        """File -> New workspace (TODO 6.10): empty everything and forget the file.
+
+        Like Load without a file: unsaved changes are offered first. Save then
+        asks for a new file instead of overwriting the last one loaded.
+        """
+        if not self._confirm_discard():
+            return
+        self._loading = True
+        try:
+            self._clear_workspace()  # TX rows, sliders, scripts, DBC, ECUs
+            self.set_id_format("hex")  # what a file without "id_format" gives
+            self._set_workspace_path(None)
+            self.btn_disable_all_ids.setEnabled(False)
+            self.btn_delete_all_ids.setEnabled(False)
+        finally:
+            self._loading = False
+            self._mark_clean()
 
     def _script_from_workspace(self, path, base_dir):
         """Script path of a workspace; a renamed template is found by its new name,
@@ -529,6 +595,20 @@ class WorkspaceMixin:
                     + ", ".join(missing)
                     + "."
                 )
+
+            # VAGILETTA ECUs (TODO 8.13); a missing sketch is kept, shown in its box
+            ecus = [
+                Ecu.from_json(data, lambda p: self._from_workspace_path(p, base))
+                for data in config["vagiletta"]["ecus"]
+            ]
+            self.set_ecus(ecus)
+            lost = [
+                f"{ecu.name} ({ecu.ino_path})"
+                for ecu in ecus
+                if ecu.ino_path and check_sketch(ecu.ino_path)
+            ]
+            if lost:
+                notes.append("Sketch(es) not usable: " + ", ".join(lost) + ".")
 
             # Row-dependent buttons follow the table, sliders or not (TODO 6.2)
             has_rows = self.tx_model.rowCount() > 0

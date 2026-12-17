@@ -1,0 +1,44 @@
+{
+  "format": "canino-workspace",
+  "version": 4,
+  "app_version": "1.8.0",
+  "dbc_file": null,
+  "global_script": null,
+  "id_format": "hex",
+  "signals": [],
+  "sliders": [],
+  "vagiletta": {
+    "ecus": [
+      {
+        "name": "ECU-C",
+        "ino": "arduino/ECU-C/ECU-C.ino",
+        "fqbn": "arduino:avr:uno",
+        "board": null
+      },
+      {
+        "name": "ECU-A",
+        "ino": "arduino/ECU-A/ECU-A.ino",
+        "fqbn": "arduino:avr:uno",
+        "board": {
+          "serial": "85736323838351F0B1C1",
+          "port": "COM7",
+          "vid": "0x2341",
+          "pid": "0x0043",
+          "name": "Arduino Uno"
+        }
+      },
+      {
+        "name": "ECU-B",
+        "ino": null,
+        "fqbn": "arduino:avr:uno",
+        "board": {
+          "serial": null,
+          "port": "COM9",
+          "vid": "0x1a86",
+          "pid": "0x7523",
+          "name": null
+        }
+      }
+    ]
+  }
+}

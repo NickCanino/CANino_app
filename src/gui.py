@@ -137,6 +137,7 @@ class MainWindow(TxPanelMixin, SliderPanelMixin, WorkspaceMixin, QMainWindow):
         self._dirty = False  # unsaved changes since the last Load/Save (TODO 6.8)
         self._loading = False  # True while load_config rebuilds the workspace
         self.id_format = "hex"  # View -> CAN ID format, saved in the workspace
+        self.ecus = []  # VAGILETTA ECUs (vagiletta_model.Ecu), A to Z (TODO 8.13)
 
         # --- MENU ---
         menubar = QMenuBar(self)
@@ -160,6 +161,11 @@ class MainWindow(TxPanelMixin, SliderPanelMixin, WorkspaceMixin, QMainWindow):
         """
         )
         file_menu = QMenu("&File", self)
+        action_new = QAction("New workspace", self)
+        action_new.setToolTip("Start an empty workspace; Save then asks for a file.")
+        action_new.triggered.connect(self.new_workspace)
+        action_new.setShortcut(QKeySequence.StandardKey.New)  # Ctrl+N (TODO 6.10)
+        action_new.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon))
         action_save = QAction("Save", self)
         action_save_as = QAction("Save As...", self)
         action_load = QAction("Load", self)
@@ -180,6 +186,7 @@ class MainWindow(TxPanelMixin, SliderPanelMixin, WorkspaceMixin, QMainWindow):
             self.style().standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton)
         )
         # Add actions to the file menu
+        file_menu.addAction(action_new)
         file_menu.addAction(action_save)
         file_menu.addAction(action_save_as)
         file_menu.addAction(action_load)
@@ -488,6 +495,13 @@ class MainWindow(TxPanelMixin, SliderPanelMixin, WorkspaceMixin, QMainWindow):
         self.tx_model.set_id_format(fmt)
         self.rx_window.set_id_format(fmt)
         self._mark_dirty()
+
+    def set_ecus(self, ecus):
+        """Replace the VAGILETTA ECUs - Load, New workspace, clear (TODO 8.13).
+
+        `self.ecus` is the model, kept A to Z; the VAGILETTA window only shows it.
+        """
+        self.ecus = sorted(ecus, key=lambda ecu: ecu.name)
 
     def open_log_folder(self):
         """Logs live in the user's app data now, not next to the exe (TODO 9.3)."""

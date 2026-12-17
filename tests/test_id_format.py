@@ -20,7 +20,7 @@ import src.tx_model as tx_model  # noqa: E402
 import src.tx_panel as tx_panel  # noqa: E402
 from src.received_frames_class import ReceivedFramesWindow  # noqa: E402
 from src.utils import format_can_id, parse_can_id  # noqa: E402
-from src.workspace import migrate  # noqa: E402
+from src.workspace import WORKSPACE_VERSION, migrate  # noqa: E402
 
 EXT = 0x18DAF110  # = 417001744
 
@@ -289,7 +289,8 @@ class WorkspaceTests(Base):
         self.choose("dec")
         path, cfg = self.save()
         self.assertEqual(cfg["id_format"], "dec")
-        self.assertEqual(cfg["version"], 3)  # no version bump (decided)
+        # id_format bumped nothing (decided); 4 comes from the ECUs (TODO 8.13)
+        self.assertEqual(cfg["version"], WORKSPACE_VERSION)
         # The IDs in the file stay hex whatever the view
         self.assertEqual([s["id"] for s in cfg["signals"]], ["0x123", "0x18DAF110"])
 
@@ -311,11 +312,12 @@ class WorkspaceTests(Base):
         self.assertEqual(h.tx_view_ids(self.mw), ["0x123", "0x18DAF110"])
 
     def test_migrate_keeps_known_formats_and_drops_unknown_ones(self):
-        cfg, notes = migrate({"version": 3, "id_format": "dec"})
+        v = WORKSPACE_VERSION
+        cfg, notes = migrate({"version": v, "id_format": "dec"})
         self.assertEqual((cfg["id_format"], notes), ("dec", []))
-        cfg, notes = migrate({"version": 3})
+        cfg, notes = migrate({"version": v})
         self.assertEqual((cfg["id_format"], notes), ("hex", []))
-        cfg, notes = migrate({"version": 3, "id_format": "octal"})
+        cfg, notes = migrate({"version": v, "id_format": "octal"})
         self.assertEqual(cfg["id_format"], "hex")
         self.assertIn("Unknown CAN ID format 'octal'", notes[0])
 
