@@ -1,0 +1,115 @@
+"""A stand-in for arduino-cli in the VAGILETTA tests (TODO 8.12, PLAN section 20).
+
+Run as `python fake_arduino_cli.py <arduino-cli arguments>`. What it answers
+comes from a JSON scenario file named by the FAKE_ARDUINO_CLI environment
+variable (every key optional):
+
+    {
+      "log": "calls.jsonl",          every call's argv appended as a JSON line
+      "board_list": {...},           `board list --format json` output
+      "board_list_error": "text",    ... or this on stderr, exit 1
+      "watch": [{event}, ...],       `board list --watch`: printed indented,
+      "watch_exit": false,           then kept running until killed (true: exit 0)
+      "core_installed": true,        `core list --format json`
+      "steps": {                     compile / upload / core update-index / core install
+        "compile": {"code": 0, "out": "text", "sleep": 0.0}
+      }
+    }
+
+`sketch new` behaves like arduino-cli 1.3.0 (checked 2026-12-17): it refuses
+invalid names and an existing <name>.ino (exit 1) and writes the clean sketch.
+Output wording differs from the real (localised) CLI: CANino never parses it.
+"""
+
+import json
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))  # the repo root, for src
+
+from src.vagiletta_model import CLEAN_SKETCH, valid_sketch_name  # noqa: E402
+
+
+def load_scenario():
+    path = os.environ.get("FAKE_ARDUINO_CLI")
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def log_call(scenario, argv):
+    if scenario.get("log"):
+        with open(scenario["log"], "a", encoding="utf-8") as f:
+            f.write(json.dumps(argv) + "\n")
+
+
+def say(text, stream=sys.stdout):
+    stream.write(text)
+    stream.flush()
+
+
+def sketch_new(path):
+    name = os.path.basename(os.path.normpath(path))
+    if not valid_sketch_name(name):
+        say(f"Error creating sketch: invalid sketch name {name!r}\n", sys.stderr)
+        return 1
+    main = os.path.join(path, name + ".ino")
+    if os.path.exists(main):
+        say("Error creating sketch: .ino file already exists\n", sys.stderr)
+        return 1
+    os.makedirs(path, exist_ok=True)
+    with open(main, "w", encoding="utf-8", newline="\n") as f:
+        f.write(CLEAN_SKETCH)
+    say(f"Sketch created in: {os.path.abspath(path)}\n")
+    return 0
+
+
+def step(scenario, name):
+    spec = (scenario.get("steps") or {}).get(name) or {}
+    for line in str(spec.get("out", f"{name} ok\n")).splitlines(keepends=True):
+        say(line)
+        time.sleep(float(spec.get("line_sleep", 0)))
+    time.sleep(float(spec.get("sleep", 0)))
+    return int(spec.get("code", 0))
+
+
+def main(argv):
+    scenario = load_scenario()
+    log_call(scenario, argv)
+    words = [a for a in argv if not a.startswith("-")]
+    if words[:1] == ["version"]:
+        say("arduino-cli  Version: fake\n")
+        return 0
+    if words[:2] == ["board", "list"]:
+        if "--watch" in argv:
+            for event in scenario.get("watch", []):
+                say(json.dumps(event, indent=2) + "\n")
+            if scenario.get("watch_exit"):
+                return 0
+            while True:  # like the real one: runs until killed
+                time.sleep(0.1)
+        if scenario.get("board_list_error"):
+            say(scenario["board_list_error"] + "\n", sys.stderr)
+            return 1
+        say(json.dumps(scenario.get("board_list", {"detected_ports": []}), indent=2))
+        return 0
+    if words[:2] == ["core", "list"]:
+        installed = scenario.get("core_installed", True)
+        platforms = [{"id": "arduino:avr", "installed_version": "1.8.8"}]
+        say(json.dumps({"platforms": platforms if installed else []}))
+        return 0
+    if words[:2] == ["sketch", "new"] and len(words) == 3:
+        return sketch_new(words[2])
+    if words[:1] in (["compile"], ["upload"]):
+        return step(scenario, words[0])
+    if words[:2] in (["core", "update-index"], ["core", "install"]):
+        return step(scenario, " ".join(words[:2]))
+    say(f"fake arduino-cli: unknown command {argv}\n", sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
