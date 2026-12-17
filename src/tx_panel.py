@@ -48,7 +48,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QMenu,
 )
-from PySide6.QtCore import Qt, QRectF, QTimer, QSettings, QSortFilterProxyModel
+from PySide6.QtCore import Qt, QRectF, QTimer, QSortFilterProxyModel
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPixmap
 import dataclasses
 import importlib.util
@@ -65,7 +65,13 @@ from src.dbc_loader import (
 )
 from src.exceptions_logger import log_exception
 from src.signal_plot_class import SOURCE_TX
-from src.utils import EXT_DEC_PREFIX, format_can_id, parse_can_id, resource_path
+from src.utils import (
+    EXT_DEC_PREFIX,
+    app_settings,
+    format_can_id,
+    parse_can_id,
+    resource_path,
+)
 from src.trace_log import TRACE_FORMATS
 from src.trace_replay import MAX_GAP_S, TraceReplayer, load_trace
 from src.tx_scheduler import TxScheduler
@@ -880,12 +886,12 @@ class TxPanelMixin:
     @staticmethod
     def replay_compress_gaps():
         """Replay preference (QSettings): shrink idle gaps > MAX_GAP_S."""
-        value = QSettings("CANinoApp", "CANinoApp").value(REPLAY_GAPS_KEY, True)
+        value = app_settings().value(REPLAY_GAPS_KEY, True)
         return value in (True, "true", 1, "1")
 
     @staticmethod
     def set_replay_compress_gaps(on):
-        QSettings("CANinoApp", "CANinoApp").setValue(REPLAY_GAPS_KEY, bool(on))
+        app_settings().setValue(REPLAY_GAPS_KEY, bool(on))
 
     def _replay_send(self, msg):
         """Replay thread: send one recorded frame (bus.send is lock-guarded)."""

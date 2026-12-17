@@ -46,14 +46,13 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QStyle,
 )
-from PySide6.QtCore import QSettings
 import json
 import os
 
 from src.dbc_loader import load_dbc
 from src.exceptions_logger import log_exception, __version__
 from src.tx_model import CAN_MAX_STD_ID, CAN_MAX_EXT_ID
-from src.utils import ID_FORMATS
+from src.utils import ID_FORMATS, app_settings
 from src.vagiletta_model import DEFAULT_FQBN, BoardRef, Ecu, check_sketch, is_ecu_name
 
 RECENT_MAX = 8
@@ -358,7 +357,7 @@ class WorkspaceMixin:
 
     @staticmethod
     def _recent_files():
-        value = QSettings("CANinoApp", "CANinoApp").value("recent_files", [])
+        value = app_settings().value("recent_files", [])
         if isinstance(value, str):  # a single entry comes back as a bare string
             value = [value]
         return [p for p in (value or []) if p]
@@ -367,7 +366,7 @@ class WorkspaceMixin:
         path = os.path.abspath(path)
         files = [p for p in self._recent_files() if p != path]
         files.insert(0, path)
-        QSettings("CANinoApp", "CANinoApp").setValue("recent_files", files[:RECENT_MAX])
+        app_settings().setValue("recent_files", files[:RECENT_MAX])
         self._rebuild_recent_menu()
 
     def _rebuild_recent_menu(self):

@@ -29,7 +29,7 @@ VAL_ 256 SIG_MODE 0 "OFF" 1 "ON" 2 "AUTO" ;
 
 
 class FakeSettings:
-    """In-memory stand-in for QSettings, so tests never touch the registry."""
+    """In-memory stand-in for app_settings(): a fresh store for every test."""
 
     _store = {}
 
@@ -47,14 +47,14 @@ class Base(unittest.TestCase):
     def setUp(self):
         self._orig_scan = ci.CANInterface.get_available_channels
         ci.CANInterface.get_available_channels = staticmethod(lambda: [])
-        self._orig_settings = workspace.QSettings
-        workspace.QSettings = FakeSettings
+        self._orig_settings = workspace.app_settings
+        workspace.app_settings = FakeSettings
         FakeSettings._store = {}
         self.mw = gui.MainWindow()
 
     def tearDown(self):
         ci.CANInterface.get_available_channels = self._orig_scan
-        workspace.QSettings = self._orig_settings
+        workspace.app_settings = self._orig_settings
         self.mw._dirty = False  # don't trip the close confirm
         h.dispose(self.mw)
 

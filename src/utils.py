@@ -22,6 +22,25 @@ _HEX_ID = re.compile(r"0[xX][0-9a-fA-F]+")
 _DEC_ID = re.compile(r"[0-9]+")  # ASCII digits only: int() also takes "1_0"
 
 
+SETTINGS_ENV = "CANINO_SETTINGS_FILE"
+
+
+def app_settings():
+    """CANino's user settings: Recent workspaces, replay gaps, Arduino IDE.
+
+    The registry key HKCU\\Software\\CANinoApp\\CANinoApp; an INI file when
+    CANINO_SETTINGS_FILE is set. The tests set it: they wrote the user's real
+    key before and filled the Recent workspaces menu with dead temp paths
+    (found 2026-12-17). Every QSettings of CANino comes from here.
+    """
+    from PySide6.QtCore import QSettings
+
+    path = os.environ.get(SETTINGS_ENV)
+    if path:
+        return QSettings(path, QSettings.Format.IniFormat)
+    return QSettings("CANinoApp", "CANinoApp")
+
+
 def format_can_id(frame_id: int, is_ext: bool = False, fmt: str = "hex") -> str:
     """0x123 for 11-bit IDs, 0x00000123 for 29-bit ones (PCAN-View style).
 

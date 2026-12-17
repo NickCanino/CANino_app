@@ -121,7 +121,7 @@ class SendNowTests(unittest.TestCase):
 
 
 class FakeSettings:
-    """In-memory stand-in for QSettings, so tests never touch the registry."""
+    """In-memory stand-in for app_settings(): a fresh store for every test."""
 
     _store = {}
 
@@ -263,14 +263,14 @@ class ReplayGuiTests(unittest.TestCase):
     def setUp(self):
         self._orig = ci.CANInterface.get_available_channels
         ci.CANInterface.get_available_channels = staticmethod(lambda: [])
-        self._orig_settings = tx_panel.QSettings
-        tx_panel.QSettings = FakeSettings
+        self._orig_settings = tx_panel.app_settings
+        tx_panel.app_settings = FakeSettings
         FakeSettings._store.clear()
         self.mw = gui.MainWindow()
 
     def tearDown(self):
         ci.CANInterface.get_available_channels = self._orig
-        tx_panel.QSettings = self._orig_settings
+        tx_panel.app_settings = self._orig_settings
         h.dispose(self.mw)
 
     def start_replay(self, path):

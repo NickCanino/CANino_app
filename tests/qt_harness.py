@@ -7,6 +7,7 @@
 - The CWD moves to a temp dir: importing src.* creates log/ in the CWD and
   MainWindow auto-loads a CWD-relative default workspace.
 - FakePCAN stands in for the PCAN-Basic DLL used by python-can.
+- QSettings go to an INI file in the temp dir, never the user's registry.
 """
 import os
 import sys
@@ -20,6 +21,12 @@ WORKDIR = tempfile.mkdtemp(prefix="canino_tests_")
 os.environ["CANINO_LOG_DIR"] = os.path.join(WORKDIR, "log")
 os.environ["CANINO_LOG_CONSOLE"] = "0"
 os.chdir(WORKDIR)
+
+# app_settings() wrote the user's real registry key: the Recent-files tests
+# filled the real Recent workspaces menu with dead temp paths (found
+# 2026-12-17). An INI file in WORKDIR instead. (QSettings.setDefaultFormat does
+# not do it: QSettings(org, app) is always the native format.)
+os.environ["CANINO_SETTINGS_FILE"] = os.path.join(WORKDIR, "settings.ini")
 
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
