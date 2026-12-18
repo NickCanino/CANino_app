@@ -24,6 +24,11 @@ The ECUs are part of the workspace: they live in `MainWindow.ecus` and this
 window only shows and edits them, so closing it loses nothing and Save works
 with it closed. Each edit goes through `MainWindow.set_ecus` (which refreshes
 the window) and marks the workspace unsaved. Design: PLAN.md section 20.
+
+The connected boards come from a BoardWatcher (`arduino-cli board list
+--watch`) that runs while the window is open (TODO 8.16). An ECU keeps its
+board while it is unplugged; a board with a serial number is found again on
+any port, and one board belongs to one ECU.
 """
 
 import os
@@ -32,10 +37,15 @@ from dataclasses import replace
 from PySide6.QtCore import QStandardPaths, Qt, QTimer
 from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QMenu,
     QMessageBox,
@@ -43,6 +53,8 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QStyle,
+    QTableWidget,
+    QTableWidgetItem,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -56,13 +68,21 @@ from src.vagiletta_model import (
     MAX_ECUS,
     SKETCH_EXT,
     SKETCH_NAME_MAX,
+    UNO_FQBN,
+    BoardRef,
+    ConnectedBoard,
     Ecu,
     EcuState,
     check_sketch,
     ecu_state,
+    ecus_on,
+    holder,
     next_ecu_name,
+    resolve,
+    short_serial,
     sketch_path,
     valid_sketch_name,
+    visible_boards,
 )
 
 TITLE = "VAGILETTA"
@@ -87,12 +107,46 @@ SKETCH_NAME_RULE = (
     f"'-' and '.', does not end with '.', and has at most {SKETCH_NAME_MAX} "
     "characters."
 )
+NO_BOARD_TEXT = "No board"
+SHOW_UNIDENTIFIED_SETTING = "vagiletta/show_unidentified"
+SETTLE_MS = 3000  # no port reported by then: there is none
+BOARD_COLS = ("Port", "Board", "Serial number", "ECU")
+BOARD_ROWS_SHOWN = 4
+UNIDENTIFIED_TIP = (
+    "Also list the serial ports where no board was recognised: Uno clones\n"
+    "with a CH340 chip, but also Bluetooth and other COM ports. A board\n"
+    "without a serial number is found by its port only."
+)
 
 
 def greyed(pixmap):
     return QPixmap.fromImage(
         pixmap.toImage().convertToFormat(QImage.Format.Format_Grayscale8)
     )
+
+
+def board_text(board: ConnectedBoard) -> str:
+    """A board in an ECU's combo: short, the box is narrow (name in the tooltip)."""
+    if board.unique:
+        return f"{board.port} - SN {short_serial(board.serial)}"
+    return f"{board.port} - {board.name or 'unidentified'}"
+
+
+def ref_text(ref: BoardRef) -> str:
+    """An ECU's board while unplugged, in its combo."""
+    what = f"SN {short_serial(ref.serial)}" if ref.unique else f"{ref.port}, port only"
+    return f"{what} (not connected)"
+
+
+def board_tooltip(board: ConnectedBoard) -> str:
+    lines = [f"{board.port}: {board.name or 'no board recognised'}"]
+    if board.fqbn:
+        lines.append(f"FQBN: {board.fqbn}")
+    if board.unique:
+        lines.append(f"Serial number: {board.serial}")
+    if board.vid or board.pid:
+        lines.append(f"USB VID:PID {board.vid or '?'}:{board.pid or '?'}")
+    return "\n".join(lines)
 
 
 class EcuBox(QFrame):
@@ -146,6 +200,21 @@ class EcuBox(QFrame):
             buttons.addWidget(btn)
         layout.addLayout(buttons)
 
+        board_row = QHBoxLayout()
+        board_row.addWidget(QLabel("Board:"))
+        self.cb_board = QComboBox()
+        self.cb_board.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self.cb_board.setToolTip(
+            f"The Arduino that is {name}. It stays assigned while unplugged;\n"
+            "with a serial number it is found again on any USB socket."
+        )
+        # activated = a user's pick only, never a refill
+        self.cb_board.activated.connect(self._board_picked)
+        board_row.addWidget(self.cb_board, 1)
+        layout.addLayout(board_row)
+
         self.lbl_state = QLabel()
         self.lbl_state.setWordWrap(True)
         self.lbl_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -172,8 +241,68 @@ class EcuBox(QFrame):
     def _context_menu(self, pos):
         self.menu().exec(self.mapToGlobal(pos))
 
-    def show_ecu(self, ecu, boards):
+    def _board_picked(self, index):
+        self.vag.pick_board(self.name, self.cb_board.itemData(index))
+
+    def board_items(self):
+        """(text, data, enabled, tooltip) of the combo, as fill_boards makes them."""
+        model = self.cb_board.model()
+        return [
+            (
+                self.cb_board.itemText(i),
+                self.cb_board.itemData(i),
+                model.item(i).isEnabled(),
+                self.cb_board.itemData(i, Qt.ItemDataRole.ToolTipRole),
+            )
+            for i in range(self.cb_board.count())
+        ]
+
+    def fill_boards(self, ecu, boards, listed):
+        """No board, the ECU's own board when unplugged, then the listed boards:
+        one held by another ECU or of another type is shown but not pickable."""
+        combo = self.cb_board
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(NO_BOARD_TEXT, None)
+        current = 0
+        mine = resolve(ecu.board, boards)
+        if ecu.board is not None and mine is None:
+            combo.addItem(ref_text(ecu.board), ecu.board)
+            combo.setItemData(
+                1,
+                f"{ecu.board.label()}: assigned to {self.name}, not connected now.",
+                Qt.ItemDataRole.ToolTipRole,
+            )
+            current = 1
+        shown = list(listed)
+        if mine is not None and mine not in shown:
+            shown.append(mine)  # its own board, even if the list hides it
+        for board in shown:
+            text, tip, enabled = board_text(board), board_tooltip(board), True
+            owner = holder(board, self.vag.ecus, skip=ecu)
+            if owner is not None:
+                text, enabled = f"{text} ({owner.name})", False
+                tip += f"\n\nAssigned to {owner.name}: one board, one ECU."
+            elif board.fqbn not in (None, ecu.fqbn):
+                kind = "an Uno" if ecu.fqbn == UNO_FQBN else ecu.fqbn
+                text, enabled = f"{text} (not {kind})", False
+            elif not board.unique:
+                tip += (
+                    f"\n\nNo serial number: {self.name} finds it on "
+                    f"{board.port} only."
+                )
+            combo.addItem(text, board)
+            index = combo.count() - 1
+            combo.setItemData(index, tip, Qt.ItemDataRole.ToolTipRole)
+            combo.model().item(index).setEnabled(enabled)
+            if board == mine:
+                current = index
+        combo.setCurrentIndex(current)
+        combo.blockSignals(False)
+
+    def show_ecu(self, ecu, boards, listed=()):
         self.ecu = ecu
+        self.fill_boards(ecu, boards, listed)
         state, text, board = ecu_state(ecu, boards)
         self.img.setPixmap(self.vag.pixmap if board else self.vag.pixmap_grey)
         self.img.setToolTip(
@@ -207,8 +336,8 @@ class VagilettaWindow(QWidget):
     def __init__(self, mw):
         super().__init__()
         self.mw = mw
-        self.boards = []  # ConnectedBoard; the live list comes with TODO 8.16
         self.boxes = {}  # ECU name -> EcuBox
+        self.settled = False  # the first ports came in, or SETTLE_MS went by
         self.setWindowTitle(TITLE)
         self.setWindowIcon(QIcon(APP_LOGO_PATH))
 
@@ -238,6 +367,7 @@ class VagilettaWindow(QWidget):
         top.addStretch(1)
         top.addWidget(self.btn_ide)
         layout.addLayout(top)
+        layout.addWidget(self._build_boards_panel())
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -254,14 +384,76 @@ class VagilettaWindow(QWidget):
         self.scroll.setWidget(canvas)
         layout.addWidget(self.scroll, 1)
 
-        self.resize(COLUMNS * (BOX_WIDTH + 12) + 60, 560)
+        self.resize(COLUMNS * (BOX_WIDTH + 12) + 60, 760)
         self._update_ide_tooltip()
+
+        self.watcher = arduino_cli.BoardWatcher(self)
+        self.watcher.changed.connect(self._boards_changed)
+        self.watcher.failed.connect(lambda _why: self.refresh())
+        self.watcher.start()
+        QTimer.singleShot(SETTLE_MS, self, self._settle)
         self.refresh()
+
+    def _build_boards_panel(self):
+        box = QGroupBox("Connected boards")
+        row = QHBoxLayout(box)
+        left = QVBoxLayout()
+        self.tbl_boards = QTableWidget(0, len(BOARD_COLS))
+        self.tbl_boards.setHorizontalHeaderLabels(BOARD_COLS)
+        self.tbl_boards.verticalHeader().setVisible(False)
+        self.tbl_boards.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_boards.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.tbl_boards.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        header = self.tbl_boards.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setStretchLastSection(True)
+        rows_px = self.tbl_boards.verticalHeader().defaultSectionSize()
+        self.tbl_boards.setFixedHeight(
+            header.sizeHint().height() + BOARD_ROWS_SHOWN * rows_px + 4
+        )
+        self.lbl_boards = QLabel()
+        left.addWidget(self.tbl_boards)
+        left.addWidget(self.lbl_boards)
+        row.addLayout(left, 1)
+
+        side = QVBoxLayout()
+        self.btn_refresh = QPushButton("Refresh")
+        self.btn_refresh.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload)
+        )
+        self.btn_refresh.setToolTip(
+            "Ask arduino-cli for the connected boards now.\n"
+            "The list follows plugging and unplugging by itself."
+        )
+        self.btn_refresh.clicked.connect(self.refresh_boards)
+        self.chk_unidentified = QCheckBox("Show unidentified")
+        self.chk_unidentified.setToolTip(UNIDENTIFIED_TIP)
+        self.chk_unidentified.setChecked(
+            str(
+                arduino_cli.settings().value(SHOW_UNIDENTIFIED_SETTING, "false")
+            ).lower()
+            == "true"
+        )
+        self.chk_unidentified.toggled.connect(self._show_unidentified)
+        side.addWidget(self.btn_refresh)
+        side.addWidget(self.chk_unidentified)
+        side.addStretch(1)
+        row.addLayout(side)
+        return box
 
     # --- view -----------------------------------------------------------------
     @property
     def ecus(self):
         return self.mw.ecus
+
+    @property
+    def boards(self):
+        """Every serial port arduino-cli reports now (ConnectedBoard)."""
+        return self.watcher.boards
+
+    def listed_boards(self):
+        """The boards the list and the combos offer."""
+        return visible_boards(self.boards, self.chk_unidentified.isChecked())
 
     def find(self, name):
         return next((ecu for ecu in self.ecus if ecu.name == name), None)
@@ -277,12 +469,13 @@ class VagilettaWindow(QWidget):
                 box.deleteLater()
         for box in self.boxes.values():
             self.grid.removeWidget(box)
+        boards, listed = self.boards, self.listed_boards()
         for i, ecu in enumerate(self.ecus):
             box = self.boxes.get(ecu.name)
             if box is None:
                 box = self.boxes[ecu.name] = EcuBox(self, ecu.name)
             self.grid.addWidget(box, i // COLUMNS, i % COLUMNS)
-            box.show_ecu(ecu, self.boards)
+            box.show_ecu(ecu, boards, listed)
         count = len(self.ecus)
         self.lbl_count.setText(f"{count} / {MAX_ECUS}")
         self.btn_add.setEnabled(count < MAX_ECUS)
@@ -292,6 +485,102 @@ class VagilettaWindow(QWidget):
             else f"All {MAX_ECUS} ECUs (ECU-A ... ECU-Z) are in use."
         )
         self.lbl_empty.setVisible(count == 0)
+        self._show_boards(listed)
+
+    def _show_boards(self, listed):
+        table = self.tbl_boards
+        table.setRowCount(len(listed))
+        for row, board in enumerate(listed):
+            owners = ", ".join(e.name for e in ecus_on(board, self.ecus)) or "-"
+            cells = (
+                board.port,
+                board.name or "unidentified",
+                short_serial(board.serial) if board.unique else "-",
+                owners,
+            )
+            for col, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setToolTip(board_tooltip(board))
+                table.setItem(row, col, item)
+        self.lbl_boards.setText(self._boards_status(listed))
+        error = self.watcher.error
+        self.lbl_boards.setStyleSheet(f"color: {BAD_COLOUR};" if error else "")
+        self.lbl_boards.setToolTip(error or "")
+
+    def _boards_status(self, listed):
+        if self.watcher.error:
+            return "Live list stopped. Press Refresh to try again."
+        if self.watcher.scanning:
+            return "Looking for boards..."
+        if not self.boards and not self.settled:
+            return "Looking for boards..."
+        hidden = len(self.boards) - len(listed)
+        found = (
+            f"{len(listed)} board{'s' if len(listed) != 1 else ''} connected."
+            if listed
+            else "No Arduino connected."
+        )
+        if hidden:
+            found += (
+                f" {hidden} other serial port{'s' if hidden != 1 else ''} hidden "
+                "(Show unidentified)."
+            )
+        return found
+
+    # --- boards -----------------------------------------------------------------
+    def _settle(self):
+        self.settled = True
+        self.refresh()
+
+    def _boards_changed(self, changes):
+        """The watch or a scan changed the list (or a scan ended)."""
+        if self.boards:
+            self.settled = True
+        self._follow_ports()
+        self.refresh()
+        if changes.errors:
+            self.lbl_boards.setToolTip("\n".join(changes.errors))
+
+    def _follow_ports(self):
+        """A board found by its serial number on another port: the ECU keeps it
+        and stores the new port. Not a user edit: the workspace stays saved."""
+        moved = []
+        for ecu in self.ecus:
+            board = resolve(ecu.board, self.boards)
+            if board is not None and ecu.board.unique and board.port != ecu.board.port:
+                moved.append(replace(ecu, board=ecu.board.with_port(board.port)))
+            else:
+                moved.append(ecu)
+        if any(a is not b for a, b in zip(moved, self.ecus)):
+            self.mw.set_ecus(moved)
+
+    def refresh_boards(self):
+        self.watcher.refresh()
+        self.refresh()
+
+    def _show_unidentified(self, checked):
+        arduino_cli.settings().setValue(SHOW_UNIDENTIFIED_SETTING, bool(checked))
+        self.refresh()
+
+    def pick_board(self, name, data):
+        """The user's pick in ECU `name`'s combo: a ConnectedBoard, or None."""
+        ecu = self.find(name)
+        if ecu is None or isinstance(data, BoardRef):
+            return  # the ECU's own unplugged board: nothing changes
+        if data is None:
+            if ecu.board is not None:
+                self._update(name, board=None)
+            return
+        owner = holder(data, self.ecus, skip=ecu)
+        if owner is not None:  # the combo greys it out; never two ECUs on one
+            return
+        ref = data.ref()
+        if ref != ecu.board:
+            self._update(name, board=ref)
+
+    def closeEvent(self, event):
+        self.watcher.stop()
+        super().closeEvent(event)
 
     def _update_ide_tooltip(self):
         ide = arduino_cli.find_arduino_ide(arduino_cli.saved_ide())

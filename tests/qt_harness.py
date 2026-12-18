@@ -8,6 +8,9 @@
   MainWindow auto-loads a CWD-relative default workspace.
 - FakePCAN stands in for the PCAN-Basic DLL used by python-can.
 - QSettings go to an INI file in the temp dir, never the user's registry.
+- arduino-cli is tests/fake_arduino_cli.py (FAKE_CLI): the VAGILETTA window
+  starts a board watch when it opens; the real one would list the user's
+  boards. A test sets FAKE_ARDUINO_CLI to a scenario file to script it.
 """
 import os
 import sys
@@ -37,6 +40,12 @@ import src.tx_scheduler as _tx_scheduler  # noqa: E402
 # No TX thread: tests fire the scheduled rows themselves (fire_tx), so frame
 # counts never depend on the wall clock. Timing tests opt in per instance.
 _tx_scheduler.TxScheduler.threaded = False
+
+import src.arduino_cli as _arduino_cli  # noqa: E402
+
+FAKE_CLI = os.path.join(REPO, "tests", "fake_arduino_cli.py")
+_arduino_cli.CLI_PREFIX = [sys.executable, FAKE_CLI]
+os.environ.pop("FAKE_ARDUINO_CLI", None)  # no scenario: a watch that reports nothing
 
 DIALOGS = []
 

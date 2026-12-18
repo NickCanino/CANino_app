@@ -26,6 +26,11 @@ import os
 import sys
 import time
 
+try:
+    import msvcrt
+except ImportError:  # not Windows
+    msvcrt = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))  # the repo root, for src
 
@@ -41,9 +46,26 @@ def load_scenario():
 
 
 def log_call(scenario, argv):
-    if scenario.get("log"):
-        with open(scenario["log"], "a", encoding="utf-8") as f:
-            f.write(json.dumps(argv) + "\n")
+    """One JSON line per call. The VAGILETTA window runs a watch and a scan at
+    once: two processes appending interleaved their lines, so each append
+    holds a lock on the file's first byte."""
+    if not scenario.get("log"):
+        return
+    line = (json.dumps(argv) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+    fd = os.open(scenario["log"], flags)
+    try:
+        if msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # retries for 10 s
+        try:
+            os.write(fd, line)  # O_APPEND: at the end whatever the position
+        finally:
+            if msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
 
 
 def say(text, stream=sys.stdout):

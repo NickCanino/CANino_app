@@ -1,22 +1,26 @@
-"""1.8.0 / sub-task 3 — TODO 8.14, 8.15, 8.20: the VAGILETTA window.
+"""1.8.0 / sub-tasks 3-4 — TODO 8.14, 8.15, 8.16, 8.20: the VAGILETTA window.
 
 ECUs as boxes (Add / Remove, A to Z, at most 26), Link INO / New INO / Open in
-the Arduino IDE, the IDE lookup. No Arduino, no arduino-cli, no IDE started:
-the file dialogs and the IDE launch are patched. Earlier VAGILETTA tests
-(TODO 8.3-8.9) covered the 2x4 node dialog this window replaces; the flash
-tests come back with the flash job (TODO 8.17).
+the Arduino IDE, the IDE lookup; the connected boards (live list, per-ECU
+combo, kept while unplugged, found again on another port). No Arduino, no
+real arduino-cli, no IDE started: the file dialogs and the IDE launch are
+patched, arduino-cli is tests/fake_arduino_cli.py (the harness). Earlier
+VAGILETTA tests (TODO 8.3-8.9) covered the 2x4 node dialog this window
+replaces; the flash tests come back with the flash job (TODO 8.17).
 
 Run from the repo root:  python -m unittest discover -s tests -v
 """
 
+import ctypes
 import json
 import os
 import tempfile
+import time
 import unittest
 
 import qt_harness as h  # noqa: F401  (must come before src imports)
 
-from PySide6.QtCore import QCoreApplication  # noqa: E402
+from PySide6.QtCore import QCoreApplication, QProcess  # noqa: E402
 from PySide6.QtWidgets import QFileDialog, QMessageBox  # noqa: E402
 
 import src.arduino_cli as cli  # noqa: E402
@@ -28,9 +32,57 @@ from src.vagiletta_model import (  # noqa: E402
     ECU_NAMES,
     BoardRef,
     Ecu,
+    board_from_entry,
+)
+from test_vagiletta_model import (  # noqa: E402
+    UNO2_SN,
+    UNO_SN,
+    clone_entry,
+    mega_entry,
+    uno_entry,
 )
 
-UNO_REF = BoardRef(port="COM7", serial="85736323838351F0B1C1", name="Arduino Uno")
+UNO_REF = BoardRef(port="COM7", serial="85736323838351F0B1C1", name="Arduino UNO")
+
+
+def add(entry):
+    return {"eventType": "add", **entry}
+
+
+def remove(port):
+    """As arduino-cli 1.3.0 printed it on the bench (2026-12-18): no serial number,
+    the port only - the tracker drops the board by port."""
+    return {
+        "eventType": "remove",
+        "port": {"address": port, "protocol": "serial", "properties": {}},
+    }
+
+
+def pump_until(condition, timeout=20.0):
+    """Run the event loop (QProcess output, timers) until `condition()`."""
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        QCoreApplication.processEvents()
+        time.sleep(0.01)
+    return condition()
+
+
+def pid_alive(pid) -> bool:
+    k32 = ctypes.WinDLL("kernel32")
+    k32.OpenProcess.restype = ctypes.c_void_p
+    handle = k32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    code = ctypes.c_ulong()
+    try:
+        k32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(handle))
+    return code.value == 259  # STILL_ACTIVE
+
+
+UNO = board_from_entry(uno_entry("COM7"))
+UNO2 = board_from_entry(uno_entry("COM8", UNO2_SN))
 
 
 def make_sketch(root, folder, filename=None):
@@ -58,7 +110,15 @@ class ArduinoCliTests(unittest.TestCase):
     def test_cli_path_is_absolute(self):
         """8.1: CreateProcess rejects a relative tools/arduino-cli.exe."""
         self.assertTrue(os.path.isabs(cli.ARDUINO_CLI))
-        self.assertEqual(cli.cli_command("version"), [cli.ARDUINO_CLI, "version"])
+        prefix, cli.CLI_PREFIX = cli.CLI_PREFIX, None
+        try:
+            self.assertEqual(cli.cli_command("version"), [cli.ARDUINO_CLI, "version"])
+        finally:
+            cli.CLI_PREFIX = prefix
+
+    def test_tests_never_run_the_real_arduino_cli(self):
+        """The window starts a board watch: in the suite it is the fake one."""
+        self.assertEqual(cli.cli_command("version")[1], h.FAKE_CLI)
 
     def test_ide_lookup_prefers_the_users_choice_then_ide_2(self):
         env = {
@@ -124,13 +184,17 @@ class ArduinoCliTests(unittest.TestCase):
 
 
 class Base(unittest.TestCase):
+    scenario = None  # a fake arduino-cli scenario for the window's watch
+
     def setUp(self):
         h.DIALOGS.clear()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        if self.scenario is not None:
+            self.use_scenario(self.scenario)
         self._orig_scan = ci.CANInterface.get_available_channels
         ci.CANInterface.get_available_channels = staticmethod(lambda: [])
         self.mw = gui.MainWindow()
-        self.tmp = tempfile.TemporaryDirectory()
-        self.dir = self.tmp.name
         self.launched = []
         self._orig_launch = cli.launch_detached
         cli.launch_detached = lambda prog, args: self.launched.append(args) or True
@@ -149,7 +213,29 @@ class Base(unittest.TestCase):
         if self.mw.vagiletta_window is not None:
             h.dispose(self.mw.vagiletta_window)
         h.dispose(self.mw)
+        os.environ.pop("FAKE_ARDUINO_CLI", None)
         self.tmp.cleanup()
+
+    def use_scenario(self, scenario):
+        """Script the fake arduino-cli; every call is logged to self.cli_log."""
+        self.cli_log = os.path.join(self.dir, "cli_log.jsonl")
+        path = os.path.join(self.dir, "scenario.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"log": self.cli_log, **scenario}, f)
+        os.environ["FAKE_ARDUINO_CLI"] = path
+
+    def cli_calls(self):
+        if not os.path.exists(self.cli_log):
+            return []
+        with open(self.cli_log, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def reopen(self):
+        """A new window (a new watch), e.g. after use_scenario."""
+        h.dispose(self.win)
+        QCoreApplication.processEvents()
+        self.mw.open_vagiletta_window()
+        self.win = self.mw.vagiletta_window
 
     def patch(self, owner, name, value):
         self.patched.append((owner, name, getattr(owner, name)))
@@ -378,6 +464,256 @@ class SketchTests(Base):
         self.pick_save(os.path.join(self.dir, "ECU-A"))
         self.win.new_ino("ECU-A")
         self.assertEqual(self.win.start_dir(), self.dir)
+
+
+class BoardTests(Base):
+    """8.16: the list and the combos, fed with watch events directly."""
+
+    def setUp(self):
+        super().setUp()
+        self.win.add_ecu()
+        self.win.add_ecu()
+        self.mw._mark_clean()
+
+    def feed(self, *events):
+        self.win.watcher._apply(list(events))
+
+    def items(self, name):
+        return [(text, enabled) for text, _, enabled, _ in self.box(name).board_items()]
+
+    def pick(self, name, text):
+        combo = self.box(name).cb_board
+        index = combo.findText(text)
+        self.assertGreaterEqual(index, 0, text)
+        combo.setCurrentIndex(index)
+        combo.activated.emit(index)  # what a user's click emits
+
+    def rows(self):
+        table = self.win.tbl_boards
+        return [
+            tuple(table.item(r, c).text() for c in range(table.columnCount()))
+            for r in range(table.rowCount())
+        ]
+
+    def test_list_and_combos_follow_the_watch(self):
+        self.feed(add(uno_entry("COM7")), add(uno_entry("COM8", UNO2_SN)))
+        self.feed(add(clone_entry("COM9")))
+        self.assertEqual(
+            self.rows(),
+            [
+                ("COM7", "Arduino UNO", "…F0B1C1", "-"),
+                ("COM8", "Arduino UNO", "…80E1D0", "-"),
+            ],
+        )
+        self.assertEqual(
+            self.win.lbl_boards.text(),
+            "2 boards connected. 1 other serial port hidden (Show unidentified).",
+        )
+        self.assertEqual(
+            self.items("ECU-A"),
+            [
+                ("No board", True),
+                ("COM7 - SN …F0B1C1", True),
+                ("COM8 - SN …80E1D0", True),
+            ],
+        )
+        self.feed(remove("COM8"))
+        self.assertEqual([r[0] for r in self.rows()], ["COM7"])
+        self.assertEqual(len(self.items("ECU-B")), 2)
+
+    def test_pick_assigns_one_board_to_one_ecu(self):
+        self.feed(add(uno_entry("COM7")), add(uno_entry("COM8", UNO2_SN)))
+        self.pick("ECU-A", "COM7 - SN …F0B1C1")
+        self.assertEqual(self.mw.ecus[0].board, UNO.ref())
+        self.assertEqual(self.mw.ecus[0].board.serial, UNO_SN)
+        self.assertTrue(self.mw._dirty)
+        self.assertEqual(self.rows()[0][3], "ECU-A")
+        self.assertEqual(
+            self.box("ECU-A").img.toolTip(), f"Board connected: {UNO.label()}"
+        )
+        # ECU-B sees it, taken
+        self.assertIn(("COM7 - SN …F0B1C1 (ECU-A)", False), self.items("ECU-B"))
+        self.win.pick_board("ECU-B", UNO)  # even past the combo: refused
+        self.assertIsNone(self.mw.ecus[1].board)
+        self.pick("ECU-B", "COM8 - SN …80E1D0")
+        self.assertEqual(self.mw.ecus[1].board.serial, UNO2_SN)
+        self.pick("ECU-A", "No board")
+        self.assertIsNone(self.mw.ecus[0].board)
+        self.assertEqual(self.rows()[0][3], "-")
+
+    def test_ready_when_sketch_and_board(self):
+        ino = make_sketch(self.dir, "Engine")
+        self.mw.set_ecus([Ecu("ECU-A", ino_path=ino, board=UNO.ref())])
+        self.assertEqual(
+            self.box("ECU-A").lbl_state.text(), f"{UNO.ref().label()}: not connected."
+        )
+        self.feed(add(uno_entry("COM7")))
+        self.assertEqual(self.box("ECU-A").lbl_state.text(), "Ready: COM7.")
+
+    def test_unplugged_board_stays_assigned(self):
+        self.feed(add(uno_entry("COM7")))
+        self.pick("ECU-A", "COM7 - SN …F0B1C1")
+        self.mw._mark_clean()
+        self.feed(remove("COM7"))
+        self.assertEqual(self.mw.ecus[0].board, UNO.ref())
+        self.assertFalse(self.mw._dirty)
+        box = self.box("ECU-A")
+        self.assertEqual(box.cb_board.currentText(), "SN …F0B1C1 (not connected)")
+        self.assertEqual(box.img.toolTip(), "No board connected.")
+        self.assertEqual(self.win.lbl_boards.text(), "No Arduino connected.")
+        # Picking the not-connected entry again changes nothing
+        self.pick("ECU-A", "SN …F0B1C1 (not connected)")
+        self.assertFalse(self.mw._dirty)
+
+    def test_found_again_on_another_port(self):
+        self.feed(add(uno_entry("COM7")))
+        self.pick("ECU-A", "COM7 - SN …F0B1C1")
+        self.mw._mark_clean()
+        self.feed(remove("COM7"))
+        self.feed(add(uno_entry("COM12")))
+        self.assertEqual(self.mw.ecus[0].board.port, "COM12")  # followed
+        self.assertEqual(self.mw.ecus[0].board.serial, UNO_SN)
+        self.assertFalse(self.mw._dirty)  # not the user's edit
+        self.assertEqual(self.box("ECU-A").cb_board.currentText(), "COM12 - SN …F0B1C1")
+
+    def test_restored_from_the_workspace(self):
+        self.mw.set_ecus([Ecu("ECU-A", board=UNO.ref())])
+        path = os.path.join(self.dir, "ws.json")
+        self.mw._save_config_to_file(path)
+        self.mw.new_workspace()
+        self.mw.load_config(path=path)
+        self.assertEqual(
+            self.box("ECU-A").cb_board.currentText(),
+            "SN …F0B1C1 (not connected)",
+        )
+        self.feed(add(uno_entry("COM3")))
+        self.assertEqual(self.box("ECU-A").cb_board.currentText(), "COM3 - SN …F0B1C1")
+
+    def test_unidentified_boards_on_request_by_port_only(self):
+        self.feed(add(clone_entry("COM9")))
+        self.assertEqual(self.rows(), [])
+        self.win.chk_unidentified.setChecked(True)
+        self.assertEqual(self.rows(), [("COM9", "unidentified", "-", "-")])
+        _, _, enabled, tip = self.box("ECU-A").board_items()[1]
+        self.assertTrue(enabled)
+        self.assertIn("finds it on COM9 only", tip)
+        self.pick("ECU-A", "COM9 - unidentified")
+        ref = self.mw.ecus[0].board
+        self.assertEqual((ref.port, ref.serial), ("COM9", None))
+        self.assertEqual(ref.label(), "COM9 (port only)")
+        self.assertEqual(self.box("ECU-A").lbl_state.text(), "No sketch linked.")
+        # Hidden again, the ECU still shows its own board
+        self.win.chk_unidentified.setChecked(False)
+        self.assertEqual(
+            self.box("ECU-A").cb_board.currentText(), "COM9 - unidentified"
+        )
+
+    def test_show_unidentified_is_remembered(self):
+        self.win.chk_unidentified.setChecked(True)
+        self.reopen()
+        self.assertTrue(self.win.chk_unidentified.isChecked())
+        self.win.chk_unidentified.setChecked(False)
+
+    def test_other_board_types_are_not_pickable(self):
+        self.feed(add(mega_entry("COM10")))
+        self.assertIn(
+            ("COM10 - SN …51A0C1 (not an Uno)", False),
+            self.items("ECU-A"),
+        )
+
+    def test_status_before_and_after_the_first_ports(self):
+        self.assertEqual(self.win.lbl_boards.text(), "Looking for boards...")
+        self.win._settle()
+        self.assertEqual(self.win.lbl_boards.text(), "No Arduino connected.")
+        self.feed(add(uno_entry("COM7")))
+        self.assertEqual(self.win.lbl_boards.text(), "1 board connected.")
+
+
+class LiveWatchTests(Base):
+    """8.16 end to end: the window's watch is a real process (the fake CLI)."""
+
+    scenario = {"watch": [add(uno_entry("COM7"))]}
+
+    def test_watch_process_fills_the_list(self):
+        self.assertTrue(pump_until(lambda: self.win.boards == [UNO]))
+        self.assertEqual(self.win.tbl_boards.item(0, 0).text(), "COM7")
+        calls = self.cli_calls()
+        self.assertIn(["board", "list", "--watch", "--format", "json"], calls)
+
+    def test_closing_the_window_kills_the_watch(self):
+        proc = self.win.watcher._watch
+        self.assertTrue(
+            pump_until(lambda: proc.state() == QProcess.ProcessState.Running)
+        )
+        pid = proc.processId()
+        self.assertTrue(pid_alive(pid))
+        h.dispose(self.win)
+        self.assertFalse(pid_alive(pid))
+
+    def test_refresh_scans(self):
+        self.use_scenario(
+            {"watch": [], "board_list": {"detected_ports": [uno_entry("COM5")]}}
+        )
+        self.reopen()
+        self.win.refresh_boards()
+        self.assertEqual(self.win.lbl_boards.text(), "Looking for boards...")
+        self.assertTrue(pump_until(lambda: not self.win.watcher.scanning))
+        self.assertEqual([b.port for b in self.win.boards], ["COM5"])
+        self.assertIn(["board", "list", "--format", "json"], self.cli_calls())
+
+    def test_scan_failure_is_shown(self):
+        self.use_scenario({"watch": [], "board_list_error": "boom"})
+        self.reopen()
+        self.win.refresh_boards()
+        self.assertTrue(pump_until(lambda: not self.win.watcher.scanning))
+        self.assertIn("boom", self.win.lbl_boards.toolTip())
+
+    def test_watch_restarts_once_then_stops(self):
+        self.patch(cli.BoardWatcher, "RESTART_MS", 50)
+        self.use_scenario({"watch": [add(uno_entry("COM7"))], "watch_exit": True})
+        failed = []
+        self.reopen()
+        self.win.watcher.failed.connect(failed.append)
+        self.assertTrue(pump_until(lambda: self.win.watcher.error is not None))
+        watches = [c for c in self.cli_calls() if "--watch" in c]
+        self.assertEqual(len(watches), 2)  # the first run and one restart
+        self.assertIn(["board", "list", "--format", "json"], self.cli_calls())
+        self.assertEqual(failed, [self.win.watcher.error])
+        self.assertIn("exit code 0", self.win.watcher.error)
+        self.assertEqual(
+            self.win.lbl_boards.text(), "Live list stopped. Press Refresh to try again."
+        )
+        # Refresh starts it again
+        self.win.refresh_boards()
+        self.assertIsNone(self.win.watcher.error)
+        self.assertTrue(self.win.watcher.running)
+
+    def test_missing_arduino_cli(self):
+        self.patch(cli, "CLI_PREFIX", [os.path.join(self.dir, "no-such-cli.exe")])
+        self.reopen()
+        self.assertIn("Cannot start arduino-cli", self.win.watcher.error or "")
+        self.assertFalse(self.win.watcher.running)
+        self.assertEqual(
+            self.win.lbl_boards.text(), "Live list stopped. Press Refresh to try again."
+        )
+
+
+class ProcessJobTests(unittest.TestCase):
+    def test_closing_the_job_kills_the_run(self):
+        """What Cancel (8.17) and a crash rely on: arduino-cli ignores its parent's end."""
+        os.environ.pop("FAKE_ARDUINO_CLI", None)
+        proc = QProcess()
+        job = cli.start_process(proc, ("board", "list", "--watch", "--format", "json"))
+        try:
+            self.assertTrue(proc.waitForStarted(10000))
+            self.assertTrue(job.handle)
+            pid = proc.processId()
+            self.assertTrue(pid_alive(pid))
+            job.close()
+            self.assertTrue(proc.waitForFinished(10000))
+            self.assertFalse(pid_alive(pid))
+        finally:
+            cli.stop_process(proc, job)
 
 
 if __name__ == "__main__":

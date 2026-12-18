@@ -79,18 +79,23 @@ REAL_WATCH_NO_BOARD = (
 
 
 def uno_entry(port, serial=UNO_SN):
-    """A genuine Uno R3 as the arduino-cli docs describe it.
-
-    TODO 8.16: replace with a capture from the bench Uno R3 when it is connected.
-    """
+    """A genuine Uno R3, laid out as arduino-cli 1.3.0 printed the two bench
+    Unos (2026-12-18); the serial numbers here are made up."""
     return {
-        "matching_boards": [{"name": "Arduino Uno", "fqbn": UNO_FQBN}],
+        "matching_boards": [{"name": "Arduino UNO", "fqbn": UNO_FQBN}],
         "port": {
             "address": port,
             "label": port,
             "protocol": "serial",
             "protocol_label": "Serial Port (USB)",
-            "properties": {"pid": "0x0043", "serialNumber": serial, "vid": "0x2341"},
+            "properties": {
+                "configuration": "",
+                "manufacturer": "Arduino (www.arduino.cc)",
+                "pid": "0x0043",
+                "product": "",
+                "serialNumber": serial,
+                "vid": "0x2341",
+            },
             "hardware_id": serial,
         },
     }
@@ -204,7 +209,7 @@ class SketchTests(unittest.TestCase):
 class BoardParseTests(unittest.TestCase):
     def test_genuine_uno(self):
         self.assertEqual(UNO.port, "COM7")
-        self.assertEqual(UNO.name, "Arduino Uno")
+        self.assertEqual(UNO.name, "Arduino UNO")
         self.assertEqual(UNO.fqbn, UNO_FQBN)
         self.assertEqual(UNO.serial, UNO_SN)
         self.assertEqual((UNO.vid, UNO.pid), ("0x2341", "0x0043"))
@@ -219,7 +224,7 @@ class BoardParseTests(unittest.TestCase):
 
     def test_label_shows_the_serial_tail(self):
         # Two Unos share "857363238383": the end tells them apart
-        self.assertEqual(UNO.label(), "COM7 - Arduino Uno, SN …F0B1C1")
+        self.assertEqual(UNO.label(), "COM7 - Arduino UNO, SN …F0B1C1")
         self.assertEqual(short_serial("ABC"), "ABC")
 
     def test_windows_instance_ids_are_not_serials(self):
