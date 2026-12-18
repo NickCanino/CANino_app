@@ -22,6 +22,7 @@
   - [Precedence](#precedence)
   - [Payload Scripts](#payload-scripts)
   - [Script Templates](#script-templates)
+- [VAGILETTA: Arduino ECUs](#vagiletta-arduino-ecus)
 - [Workspace Files](#workspace-files)
 - [License](#license)
 
@@ -34,7 +35,7 @@ CANino App is a Windows desktop application (Python + Qt) to transmit, receive a
 - Load DBC files for message names, signal sliders, live gauges (XMetro) and live time plots (Signal Plot).
 - Watch the bus state (OK, error warning, error passive, bus-off) while connected, and connect in listen-only mode to sniff a network without ever driving it.
 - Save and load complete workspaces (TX table, scripts, sliders, DBC) as JSON files.
-- Flash up to 8 Arduino Uno nodes from the VAGILETTA window (the generated sketch is still a placeholder).
+- Program Arduino Uno boards as ECUs (ECU-A … ECU-Z) from the VAGILETTA window: each ECU links your own sketch and its board, and CANino compiles and flashes it with the bundled arduino-cli.
 
 ## Supported Devices
 
@@ -273,24 +274,36 @@ With a DBC loaded, two menu windows show decoded signals live, fed by received a
 
 Both follow `Load` / `Load DBC`: changing the DBC updates their available signals.
 
+# VAGILETTA: Arduino ECUs
+
+**Tools → VAGILETTA** opens a window to program Arduino Uno R3 boards (other boards are not supported yet) that act as ECUs on a CAN bus, for example with an MCP2515 module. The ECUs belong to the workspace: they are saved and restored with it, and a clean workspace has none.
+
+- **ECUs.** `Add ECU` adds ECU-A, then ECU-B … up to ECU-Z (26); the first free letter is used. ✕ (or right-click) removes one; no file is deleted.
+- **Sketch.** `Link INO` links an existing Arduino sketch (`.ino`; its folder must have the same name as the file, case included). `New INO` creates a clean sketch in a folder you choose and opens it in the Arduino IDE (IDE 2 is preferred; `Arduino IDE...` picks another). `Open` opens the linked sketch.
+- **Boards.** *Connected boards* lists the Arduino boards on USB, updated as you plug and unplug (`Refresh` asks again; `Show unidentified` also lists ports where no board was recognised, such as Uno clones with a CH340 chip). Each ECU's `Board` menu picks which board is that ECU. One board belongs to one ECU, and an ECU keeps its board while it is unplugged. A genuine Uno is found again by its USB serial number whatever its port; a board without one is matched by its COM port only and CANino asks before flashing it.
+- **Build and flash.** The target is the ECU with the orange border: click a box, or plug in its board. `Verify` compiles; `Compile && Flash` compiles and uploads to the target's board; `Flash all connected` does so for every ready ECU in turn and ends with a summary. arduino-cli's text is in the `Output` pane (it opens on a failure); `Cancel` stops the job. A job locks its ECU, and closing the window or loading another workspace asks first. If an upload fails, the Arduino IDE's Serial Monitor may be holding the port.
+
+arduino-cli shares the Arduino IDE's boards and libraries (`%LOCALAPPDATA%\Arduino15`, `Documents\Arduino`): a sketch that builds in the IDE builds here, and the `arduino:avr` core is installed on first use if missing. Builds are cached in `%LOCALAPPDATA%\CANinoApp\arduino_build`.
+
 # Workspace Files
 
-`File → Save / Save As / Load` (shortcuts `Ctrl+S` / `Ctrl+O`) store the whole workspace in a JSON file. `File → Recent workspaces` reopens a recent one, and CANino asks before discarding unsaved changes (the title shows `*` while there are any). `Help → About` shows the version and library versions.
+`File → Save / Save As / Load` (shortcuts `Ctrl+S` / `Ctrl+O`) store the whole workspace in a JSON file. `File → New workspace` (`Ctrl+N`) empties it after the same unsaved-changes question. `File → Recent workspaces` reopens a recent one, and CANino asks before discarding unsaved changes (the title shows `*` while there are any). `Help → About` shows the version and library versions.
 
 | Key | Content |
 |---|---|
-| `format`, `version` | `"canino-workspace"`, `3` |
+| `format`, `version` | `"canino-workspace"`, `4` |
 | `app_version` | the CANino version that saved the file (information only) |
 | `dbc_file` | DBC file |
 | `global_script` | global payload script |
 | `id_format` | `"hex"` or `"dec"`: the ID view of the tables (**View → CAN ID format**); optional, missing = `"hex"` |
 | `signals` | one entry per TX row: `enabled`, `id` (`"0x123"`, always hex), `ext`, `fd` and `rtr` (`true`/`false`), `name`, `period` (ms), `payload` (`"00 11 …"`), `dlc`, `script_path` |
 | `sliders` | one entry per slider: `msg_name`, `signal_name`, `frame_id`, `is_ext`, `value` (physical value), `unit` |
+| `vagiletta` | `{"ecus": [...]}`: per ECU `name` (`ECU-A` … `ECU-Z`), `ino` (sketch path, relative like scripts), `fqbn`, `board` (`serial`, `port`, `vid`, `pid`, `name`, or `null`) |
 
-- **Older files load.** A file without `version` (CANino 1.5 and earlier) is converted when it is loaded: missing ID formats are taken from the ID (above `0x7FF` = extended), missing or `null` CAN FD flags mean classic CAN, `\` in paths becomes `/`, old slider positions become values, and scripts linked under the template names used before August 2025 are found under their new names. `File → Load` lists what was converted; `Save` writes the new format. Rows that cannot be read (bad or duplicate IDs) are skipped and listed. A file written by a newer CANino is refused and the current workspace is kept.
+- **Older files load.** A file without `version` (CANino 1.5 and earlier) is converted when it is loaded: missing ID formats are taken from the ID (above `0x7FF` = extended), missing or `null` CAN FD flags mean classic CAN, `\` in paths becomes `/`, old slider positions become values, and scripts linked under the template names used before August 2025 are found under their new names. `File → Load` lists what was converted; `Save` writes the new format. Rows that cannot be read (bad or duplicate IDs) are skipped and listed. Files of version 1–3 (before 1.8) have no ECUs. A file written by a newer CANino is refused and the current workspace is kept; CANino 1.7.x cannot open a version 4 file.
 
 - Paths are stored **relative to the JSON file**, so a project folder can be moved or shared as a whole (absolute when the file is on another drive). Files from older versions, with paths relative to the working directory, still load.
-- **Load replaces** the current workspace: TX rows, sliders, global script and DBC. A running transmission is stopped first. A file that cannot be read leaves the current workspace untouched.
+- **Load replaces** the current workspace: TX rows, sliders, global script, DBC and ECUs. A running transmission is stopped first. A file that cannot be read leaves the current workspace untouched.
 - **Save** writes to the file last loaded or saved (shown in the window title), otherwise it asks for a file like `Save As`.
 
 # License

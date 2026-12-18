@@ -3,6 +3,30 @@
 All notable changes to CANino App. Versions from 1.4.0 on are PySide6 builds;
 1.3.x and earlier were PyQt6.
 
+## 1.8.0 — VAGILETTA: ECUs with their own sketches
+
+Added
+- **VAGILETTA rebuilt.** ECU-A … ECU-Z (up to 26; none in a clean workspace),
+  each linking **your own sketch** (`Link INO`, `New INO` = a clean sketch
+  opened in the Arduino IDE 2, `Open`) and an Arduino Uno R3. The old 2×4
+  placeholder-sketch flasher is gone.
+- **Connected boards**: a live list (arduino-cli `board list --watch`), a
+  board menu per ECU, one board per ECU. An ECU keeps its board while it is
+  unplugged; a genuine Uno is found again by its USB serial number; boards
+  without one (clones) are matched by COM port and asked about before a flash.
+- **Verify / Compile & Flash / Flash all connected** on the target ECU, with a
+  streamed Output pane, Cancel (kills arduino-cli, avrdude and their children)
+  and a per-ECU result. Incremental builds in
+  `%LOCALAPPDATA%\CANinoApp\arduino_build`.
+- Workspace **version 4** stores the ECUs (`vagiletta`); older files load
+  with none. 1.7.x cannot open version 4 files.
+- **File → New workspace** (`Ctrl+N`).
+
+Fixed
+- The test suite no longer writes the user's settings (it had filled
+  *Recent workspaces* with temporary files).
+- arduino-cli processes no longer outlive CANino after a crash.
+
 ## 1.7.4 — Window tweaks
 
 Changed
