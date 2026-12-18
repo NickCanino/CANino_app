@@ -559,6 +559,14 @@ class MainWindow(TxPanelMixin, SliderPanelMixin, WorkspaceMixin, QMainWindow):
     def _forget_vagiletta(self, *_):
         self.vagiletta_window = None
 
+    def _stop_vagiletta_job(self) -> bool:
+        """A VAGILETTA flash job holds Load / New workspace / Exit until the user
+        agrees to stop it (TODO 8.17). True = go on."""
+        window = self.vagiletta_window
+        if window is None or not shiboken6.isValid(window):
+            return True
+        return window.confirm_stop()
+
     def refresh_bus_list(self):
         self.cb_bus_tx.clear()
         if self.cb_interface.currentData() == "virtual":

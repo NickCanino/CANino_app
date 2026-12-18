@@ -34,6 +34,7 @@ Design and evidence: PLAN.md section 20.
 """
 
 import enum
+import hashlib
 import json
 import os
 import re
@@ -489,3 +490,68 @@ def ready_ecus(ecus, boards):
         for e in sorted(ecus, key=lambda e: e.name)
         if ecu_state(e, boards)[0] is EcuState.READY
     ]
+
+
+# --- build and flash (TODO 8.17 / 8.19) -------------------------------------------
+
+
+def platform_of(fqbn) -> str:
+    """The core a board type needs: arduino:avr:uno -> arduino:avr."""
+    return fqbn.rsplit(":", 1)[0]
+
+
+def build_key(ino_path, fqbn) -> str:
+    """The build cache folder of one sketch for one board type.
+
+    One folder per sketch and type keeps builds incremental (a rebuild took
+    2.2 s instead of 4.8 s on the bench); nothing is written next to the
+    sketch, which may sit in OneDrive.
+    """
+    text = os.path.normcase(os.path.abspath(ino_path)) + "|" + fqbn
+    return hashlib.md5(text.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
+
+
+def verify_problem(ecu):
+    """Why Verify (compile only) cannot run on `ecu`: short text, or None."""
+    issue = sketch_issue(ecu.ino_path)
+    return issue[0] if issue else None
+
+
+def flash_problem(ecu, boards):
+    """Why Compile & Flash cannot run on `ecu` now: short text, or None."""
+    state, text, _ = ecu_state(ecu, boards)
+    return None if state is EcuState.READY else text
+
+
+def flash_batch(ecus, boards):
+    """Flash all connected: ([(ecu, board)] to flash, A to Z; [(ecu, reason)] not).
+
+    Two ECUs may hold the same port-only board (clones plugged into one socket
+    at different times): which sketch is meant cannot be told, so neither is
+    flashed in a batch.
+    """
+    ready, skipped = [], []
+    for ecu in sorted(ecus, key=lambda e: e.name):
+        state, text, board = ecu_state(ecu, boards)
+        if state is EcuState.READY:
+            ready.append((ecu, board))
+        else:
+            skipped.append((ecu, text))
+    by_port = {}
+    for ecu, board in ready:
+        by_port.setdefault(board.port, []).append(ecu.name)
+    batch = []
+    for ecu, board in ready:
+        sharing = [n for n in by_port[board.port] if n != ecu.name]
+        if sharing:
+            skipped.append(
+                (
+                    ecu,
+                    f"{board.port} is also the board of {', '.join(sharing)} "
+                    "(port only): flash them one at a time.",
+                )
+            )
+        else:
+            batch.append((ecu, board))
+    skipped.sort(key=lambda item: item[0].name)
+    return batch, skipped

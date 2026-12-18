@@ -335,23 +335,28 @@ class WorkspaceMixin:
         self._update_title()
 
     def _confirm_discard(self) -> bool:
-        """Ask before dropping unsaved changes; True to proceed, False to cancel."""
-        if not self._dirty:
-            return True
-        choice = QMessageBox.question(
-            self,
-            "Unsaved changes",
-            "The workspace has unsaved changes. Save them first?",
-            QMessageBox.StandardButton.Save
-            | QMessageBox.StandardButton.Discard
-            | QMessageBox.StandardButton.Cancel,
-        )
-        if choice == QMessageBox.StandardButton.Cancel:
-            return False
-        if choice == QMessageBox.StandardButton.Save:
-            self.save_config()
-            return not self._dirty  # a cancelled Save As leaves it dirty
-        return True  # Discard
+        """Ask before dropping unsaved changes; True to proceed, False to cancel.
+
+        Then a running VAGILETTA job (TODO 8.17): Load, New workspace and Exit
+        go on only once the user agreed to stop it - asked last, so a Cancel in
+        the first question never kills a flash for nothing.
+        """
+        if self._dirty:
+            choice = QMessageBox.question(
+                self,
+                "Unsaved changes",
+                "The workspace has unsaved changes. Save them first?",
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+            )
+            if choice == QMessageBox.StandardButton.Cancel:
+                return False
+            if choice == QMessageBox.StandardButton.Save:
+                self.save_config()
+                if self._dirty:  # a cancelled Save As leaves it dirty
+                    return False
+        return self._stop_vagiletta_job()
 
     # --- recent workspaces (TODO 6.8) ---
 

@@ -20,7 +20,7 @@ import unittest
 
 import qt_harness as h  # noqa: F401  (must come before src imports)
 
-from PySide6.QtCore import QCoreApplication, QProcess  # noqa: E402
+from PySide6.QtCore import QCoreApplication, QProcess, Qt  # noqa: E402
 from PySide6.QtWidgets import QFileDialog, QMessageBox  # noqa: E402
 
 import src.arduino_cli as cli  # noqa: E402
@@ -105,7 +105,12 @@ class ArduinoCliTests(unittest.TestCase):
 
     def test_build_dir_outside_the_cwd(self):
         """8.8: builds go to %LOCALAPPDATA%\\CANinoApp, not ./arduino_build in OneDrive."""
-        self.assertTrue(cli.build_dir().startswith(os.environ["LOCALAPPDATA"]))
+        mine = os.environ.pop(cli.BUILD_DIR_ENV)
+        try:
+            self.assertTrue(cli.build_dir().startswith(os.environ["LOCALAPPDATA"]))
+        finally:
+            os.environ[cli.BUILD_DIR_ENV] = mine
+        self.assertTrue(cli.build_dir().startswith(h.WORKDIR))  # the tests' own
 
     def test_cli_path_is_absolute(self):
         """8.1: CreateProcess rejects a relative tools/arduino-cli.exe."""
@@ -714,6 +719,359 @@ class ProcessJobTests(unittest.TestCase):
             self.assertFalse(pid_alive(pid))
         finally:
             cli.stop_process(proc, job)
+
+
+class FlashTests(Base):
+    """8.17 / 8.19 end to end: FlashJob runs the fake arduino-cli process."""
+
+    scenario = {"watch": []}
+
+    def setUp(self):
+        super().setUp()
+        self.sketches = {}
+
+    def with_scenario(self, **scenario):
+        self.use_scenario({"watch": [], **scenario})
+
+    def ecu(self, name, board=None):
+        ino = self.sketches.setdefault(name, make_sketch(self.dir, name))
+        return Ecu(name, ino_path=ino, board=board.ref() if board else None)
+
+    def setup_ecus(self, *ecus, boards=()):
+        self.mw.set_ecus(list(ecus))
+        self.win.watcher._apply([add(e) for e in boards])
+        self.mw._mark_clean()
+
+    def run_job(self, action, *names):
+        if names:
+            self.win.set_target(names[0])
+        action()
+        self.assertTrue(pump_until(lambda: not self.win.busy, 60), "job still running")
+
+    def result(self, name):
+        return self.win.results[name]
+
+    def calls(self, verb=None):
+        """The job's arduino-cli calls (not the window's board watch)."""
+        return [
+            c
+            for c in self.cli_calls()
+            if c[0] != "board" and (verb is None or c[0] == verb)
+        ]
+
+    def build_path(self, name):
+        from src.vagiletta_model import build_key
+
+        return os.path.join(
+            cli.build_dir(), build_key(self.sketches[name], "arduino:avr:uno")
+        )
+
+    def output(self):
+        return self.win.txt_output.toPlainText()
+
+    def test_verify_compiles_into_the_ecus_build_cache(self):
+        self.setup_ecus(self.ecu("ECU-A"))
+        self.run_job(self.win.verify, "ECU-A")
+        sketch_dir = os.path.dirname(self.sketches["ECU-A"])
+        self.assertEqual(
+            self.calls(),
+            [
+                ["core", "list", "--format", "json"],
+                [
+                    "compile",
+                    "--fqbn",
+                    "arduino:avr:uno",
+                    "--build-path",
+                    self.build_path("ECU-A"),
+                    sketch_dir,
+                ],
+            ],
+        )
+        result = self.result("ECU-A")
+        self.assertTrue(result.ok)
+        self.assertEqual(result.short, "Compiled.")
+        self.assertTrue(self.box("ECU-A").lbl_result.text().endswith("Compiled."))
+        self.assertIn("> arduino-cli compile", self.output())
+        self.assertIn("compile ok", self.output())
+        self.assertFalse(self.win.btn_output.isChecked())  # nothing to look at
+        self.assertTrue(self.win.btn_verify.isEnabled())
+        self.assertFalse(self.win.progress.isVisibleTo(self.win))
+
+    def test_flash_uploads_what_it_built(self):
+        self.setup_ecus(self.ecu("ECU-A", UNO), boards=[uno_entry("COM7")])
+        self.run_job(self.win.flash, "ECU-A")
+        self.assertEqual(
+            self.calls("upload"),
+            [
+                [
+                    "upload",
+                    "-p",
+                    "COM7",
+                    "--fqbn",
+                    "arduino:avr:uno",
+                    "--input-dir",
+                    self.build_path("ECU-A"),
+                    os.path.dirname(self.sketches["ECU-A"]),
+                ]
+            ],
+        )
+        self.assertEqual(self.result("ECU-A").short, "Flashed to COM7.")
+        self.assertFalse(self.mw._dirty)  # a flash is no workspace edit
+
+    def test_compile_error_opens_the_output(self):
+        self.with_scenario(
+            steps={
+                "compile": {
+                    "code": 1,
+                    "out": "In file included from ...\n" * 60
+                    + "ECU-A.ino:3:1: error: 'x' was not declared\n",
+                }
+            }
+        )
+        self.setup_ecus(self.ecu("ECU-A", UNO), boards=[uno_entry("COM7")])
+        self.run_job(self.win.flash, "ECU-A")
+        self.assertEqual(self.calls("upload"), [])
+        result = self.result("ECU-A")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.short, "Compile failed.")
+        self.assertTrue(self.win.btn_output.isChecked())
+        self.assertIn("error: 'x' was not declared", self.output())
+        # Opened on the failure: scrolled to the end, where the reason is
+        for _ in range(3):
+            QCoreApplication.processEvents()
+        bar = self.win.txt_output.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+        self.assertIn(vag.BAD_COLOUR, self.box("ECU-A").lbl_result.styleSheet())
+
+    def test_upload_error_names_the_serial_monitor(self):
+        self.with_scenario(steps={"upload": {"code": 1, "out": "cannot open port\n"}})
+        self.setup_ecus(self.ecu("ECU-A", UNO), boards=[uno_entry("COM7")])
+        self.run_job(self.win.flash, "ECU-A")
+        result = self.result("ECU-A")
+        self.assertEqual(result.short, "Upload to COM7 failed.")
+        self.assertIn("Serial Monitor", result.message)
+
+    def test_missing_core_is_installed_first(self):
+        self.with_scenario(core_installed=False)
+        self.setup_ecus(self.ecu("ECU-A"))
+        self.run_job(self.win.verify, "ECU-A")
+        self.assertEqual(
+            [c[:2] for c in self.calls()],
+            [
+                ["core", "list"],
+                ["core", "update-index"],
+                ["core", "install"],
+                ["compile", "--fqbn"],
+            ],
+        )
+        self.assertEqual(self.calls("core")[2], ["core", "install", "arduino:avr"])
+
+    def test_board_unplugged_during_the_build_is_not_flashed(self):
+        self.with_scenario(steps={"compile": {"sleep": 1.5}})
+        self.setup_ecus(self.ecu("ECU-A", UNO), boards=[uno_entry("COM7")])
+        self.win.set_target("ECU-A")
+        self.win.flash()
+        self.assertTrue(pump_until(lambda: self.win.job_step == "Compiling"))
+        self.win.watcher._apply([remove("COM7")])
+        self.assertTrue(pump_until(lambda: not self.win.busy))
+        self.assertEqual(self.calls("upload"), [])
+        result = self.result("ECU-A")
+        self.assertEqual(result.short, "Not flashed: board gone.")
+        self.assertIn("not connected", result.message)
+
+    def test_board_moved_during_the_build_is_flashed_on_its_new_port(self):
+        self.with_scenario(steps={"compile": {"sleep": 1.5}})
+        self.setup_ecus(self.ecu("ECU-A", UNO), boards=[uno_entry("COM7")])
+        self.win.set_target("ECU-A")
+        self.win.flash()
+        self.assertTrue(pump_until(lambda: self.win.job_step == "Compiling"))
+        self.win.watcher._apply([remove("COM7"), add(uno_entry("COM12"))])
+        self.assertTrue(pump_until(lambda: not self.win.busy))
+        self.assertEqual([c[2] for c in self.calls("upload")], ["COM12"])
+
+    def wait_for_step(self, prefix):
+        self.assertTrue(
+            pump_until(
+                lambda: self.win.job_step.startswith(prefix)
+                and self.win.job._proc is not None
+                and self.win.job._proc.state() == QProcess.ProcessState.Running
+            )
+        )
+        return self.win.job._proc.processId()
+
+    def test_cancel_kills_the_build(self):
+        self.with_scenario(steps={"compile": {"sleep": 60}})
+        self.setup_ecus(self.ecu("ECU-A", UNO), boards=[uno_entry("COM7")])
+        self.win.set_target("ECU-A")
+        self.win.flash()
+        pid = self.wait_for_step("Compiling")
+        started = time.monotonic()
+        self.win.cancel_job()
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertFalse(self.win.busy)
+        self.assertFalse(pid_alive(pid))
+        result = self.result("ECU-A")
+        self.assertTrue(result.cancelled)
+        self.assertEqual(result.short, "Cancelled.")
+        self.assertIn(vag.CANCELLED_COLOUR, self.box("ECU-A").lbl_result.styleSheet())
+        self.assertEqual(self.calls("upload"), [])
+
+    def test_cancel_during_the_upload_warns(self):
+        self.with_scenario(steps={"upload": {"sleep": 60}})
+        self.setup_ecus(self.ecu("ECU-A", UNO), boards=[uno_entry("COM7")])
+        self.win.set_target("ECU-A")
+        self.win.flash()
+        self.wait_for_step("Uploading to COM7")
+        self.win.cancel_job()
+        self.assertIn("half-written sketch", self.result("ECU-A").message)
+
+    def test_buttons_say_what_is_missing(self):
+        self.setup_ecus(Ecu("ECU-A"), self.ecu("ECU-B"))
+        self.win.set_target(None)
+        self.assertFalse(self.win.btn_verify.isEnabled())
+        self.assertEqual(self.win.btn_verify.toolTip(), vag.NO_TARGET)
+        self.win.set_target("ECU-A")
+        self.assertEqual(self.win.btn_verify.toolTip(), "ECU-A: No sketch linked.")
+        self.win.set_target("ECU-B")
+        self.assertTrue(self.win.btn_verify.isEnabled())
+        self.assertFalse(self.win.btn_flash.isEnabled())
+        self.assertEqual(self.win.btn_flash.toolTip(), "ECU-B: No board assigned.")
+        self.assertFalse(self.win.btn_flash_all.isEnabled())
+        self.assertIn("No ECU is ready", self.win.btn_flash_all.toolTip())
+        self.assertFalse(self.win.btn_cancel.isEnabled())
+        self.assertEqual(
+            self.win.lbl_target.text(), "Target: ECU-B - ECU-B.ino -> no board"
+        )
+
+    def test_target_follows_click_add_use_and_plug(self):
+        from PySide6.QtTest import QTest
+
+        self.setup_ecus(self.ecu("ECU-A"), self.ecu("ECU-B", UNO2))
+        self.win.set_target(None)
+        QTest.mouseClick(self.box("ECU-A").lbl_sketch, Qt.MouseButton.LeftButton)
+        self.assertEqual(self.win.target, "ECU-A")  # a label passes the click on
+        self.assertTrue(self.box("ECU-A").targeted)
+        self.win.unlink_ino("ECU-B")
+        self.assertEqual(self.win.target, "ECU-B")
+        self.win.add_ecu()
+        self.assertEqual(self.win.target, "ECU-C")
+        self.win.watcher._apply([add(uno_entry("COM8", UNO2_SN))])
+        self.assertEqual(self.win.target, "ECU-B")  # its board was plugged in
+        self.win.remove_ecu("ECU-B")
+        self.assertIsNone(self.win.target)
+
+    def test_a_job_locks_its_ecu(self):
+        self.with_scenario(steps={"compile": {"sleep": 60}})
+        self.setup_ecus(
+            self.ecu("ECU-A", UNO), self.ecu("ECU-B"), boards=[uno_entry("COM7")]
+        )
+        self.win.set_target("ECU-A")
+        self.win.flash()
+        self.wait_for_step("Compiling")
+        box = self.box("ECU-A")
+        self.assertFalse(box.btn_link.isEnabled())
+        self.assertFalse(box.cb_board.isEnabled())
+        self.assertFalse(self.win.btn_verify.isEnabled())
+        self.assertTrue(self.win.btn_cancel.isEnabled())
+        self.assertEqual(box.lbl_result.text(), "Compiling...")
+        self.win.remove_ecu("ECU-A")
+        self.win.pick_board("ECU-A", None)
+        self.win.unlink_ino("ECU-A")
+        self.assertEqual(self.mw.ecus[0].board, UNO.ref())
+        self.assertIsNotNone(self.mw.ecus[0].ino_path)
+        self.win.unlink_ino("ECU-B")  # the others stay editable
+        self.assertIsNone(self.mw.ecus[1].ino_path)
+        self.win.cancel_job()
+        self.assertTrue(box.btn_link.isEnabled())
+
+    def test_flash_all_goes_on_after_a_failure_and_sums_up(self):
+        self.with_scenario(steps={"upload COM7": {"code": 1}})
+        self.setup_ecus(
+            self.ecu("ECU-A", UNO),
+            self.ecu("ECU-B", UNO2),
+            self.ecu("ECU-C"),
+            boards=[uno_entry("COM7"), uno_entry("COM8", UNO2_SN)],
+        )
+        self.assertIn("ECU-A -> COM7\nECU-B -> COM8", self.win.btn_flash_all.toolTip())
+        h.DIALOGS.clear()
+        self.run_job(self.win.flash_all)
+        self.assertEqual([c[2] for c in self.calls("upload")], ["COM7", "COM8"])
+        self.assertFalse(self.result("ECU-A").ok)
+        self.assertTrue(self.result("ECU-B").ok)
+        kind, _, text = h.DIALOGS[-1]
+        self.assertEqual(kind, "warning")
+        self.assertIn("1 of 2 flashed", text)
+        self.assertIn("ECU-A: Upload to COM7 failed", text)
+        self.assertIn("ECU-B: Flashed to COM8", text)
+        self.assertIn("ECU-C: not flashed - No board assigned.", text)
+
+    def test_cancel_stops_the_whole_batch(self):
+        self.with_scenario(steps={"compile": {"sleep": 60}})
+        self.setup_ecus(
+            self.ecu("ECU-A", UNO),
+            self.ecu("ECU-B", UNO2),
+            boards=[uno_entry("COM7"), uno_entry("COM8", UNO2_SN)],
+        )
+        self.win.flash_all()
+        self.wait_for_step("Compiling")
+        self.win.cancel_job()
+        self.assertFalse(self.win.busy)
+        self.assertNotIn("ECU-B", self.win.results)
+        self.assertIn("0 of 1 flashed", h.DIALOGS[-1][2])
+
+    def test_port_only_board_asks_first(self):
+        self.setup_ecus(
+            self.ecu("ECU-A", board_from_entry(clone_entry("COM9"))),
+            boards=[clone_entry("COM9")],
+        )
+        self.answer(QMessageBox.StandardButton.No)
+        self.win.set_target("ECU-A")
+        self.win.flash()
+        self.assertFalse(self.win.busy)
+        self.assertEqual(self.calls(), [])
+        self.answer(QMessageBox.StandardButton.Yes)
+        self.run_job(self.win.flash, "ECU-A")
+        self.assertEqual([c[2] for c in self.calls("upload")], ["COM9"])
+
+    def test_new_workspace_during_a_job_asks_to_stop_it(self):
+        self.with_scenario(steps={"compile": {"sleep": 60}})
+        self.setup_ecus(self.ecu("ECU-A"))
+        self.win.set_target("ECU-A")
+        self.win.verify()
+        pid = self.wait_for_step("Compiling")
+        self.answer(QMessageBox.StandardButton.No)
+        self.mw.new_workspace()
+        self.assertTrue(self.win.busy)
+        self.assertEqual(len(self.mw.ecus), 1)
+        self.answer(QMessageBox.StandardButton.Yes)
+        self.mw.new_workspace()
+        self.assertFalse(self.win.busy)
+        self.assertFalse(pid_alive(pid))
+        self.assertEqual(self.mw.ecus, [])
+
+    def test_closing_the_window_during_a_job_asks(self):
+        self.with_scenario(steps={"compile": {"sleep": 60}})
+        self.setup_ecus(self.ecu("ECU-A"))
+        self.win.set_target("ECU-A")
+        self.win.verify()
+        pid = self.wait_for_step("Compiling")
+        self.answer(QMessageBox.StandardButton.No)
+        self.assertFalse(self.win.close())
+        self.assertTrue(self.win.busy)
+        self.answer(QMessageBox.StandardButton.Yes)
+        h.dispose(self.win)
+        QCoreApplication.processEvents()
+        self.assertFalse(pid_alive(pid))
+        self.assertIsNone(self.mw.vagiletta_window)
+
+    def test_missing_arduino_cli_fails_the_job(self):
+        self.patch(cli, "CLI_PREFIX", [os.path.join(self.dir, "no-such-cli.exe")])
+        self.setup_ecus(self.ecu("ECU-A"))
+        self.run_job(self.win.verify, "ECU-A")
+        result = self.result("ECU-A")
+        self.assertEqual(result.short, "arduino-cli did not start.")
+        self.assertIn("Cannot start arduino-cli", result.message)
 
 
 if __name__ == "__main__":

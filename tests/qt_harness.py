@@ -7,7 +7,8 @@
 - The CWD moves to a temp dir: importing src.* creates log/ in the CWD and
   MainWindow auto-loads a CWD-relative default workspace.
 - FakePCAN stands in for the PCAN-Basic DLL used by python-can.
-- QSettings go to an INI file in the temp dir, never the user's registry.
+- QSettings go to an INI file in the temp dir, never the user's registry; the
+  arduino-cli build cache to the temp dir too.
 - arduino-cli is tests/fake_arduino_cli.py (FAKE_CLI): the VAGILETTA window
   starts a board watch when it opens; the real one would list the user's
   boards. A test sets FAKE_ARDUINO_CLI to a scenario file to script it.
@@ -30,6 +31,8 @@ os.chdir(WORKDIR)
 # 2026-12-17). An INI file in WORKDIR instead. (QSettings.setDefaultFormat does
 # not do it: QSettings(org, app) is always the native format.)
 os.environ["CANINO_SETTINGS_FILE"] = os.path.join(WORKDIR, "settings.ini")
+# The flash tests' (fake) builds go here, not to the user's build cache
+os.environ["CANINO_BUILD_DIR"] = os.path.join(WORKDIR, "arduino_build")
 
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 

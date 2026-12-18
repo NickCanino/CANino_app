@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
@@ -46,7 +47,9 @@ from src.vagiletta_model import (
     BoardChanges,
     BoardTracker,
     WatchParser,
+    build_key,
     parse_board_list,
+    platform_of,
 )
 
 # Absolute and normalised: CreateProcess rejects "tools/arduino-cli.exe"
@@ -78,22 +81,27 @@ def cli_command(*args):
     return [*prefix, *args]
 
 
+BUILD_DIR_ENV = "CANINO_BUILD_DIR"  # the tests' own build cache
+
+
 def build_dir():
     """Build cache in the user's local app data, not in the CWD (TODO 8.8).
 
     ./arduino_build sat inside the OneDrive repo, whose sync locked it
-    (PermissionError in the field logs).
+    (PermissionError in the field logs). CANINO_BUILD_DIR overrides it.
     """
+    if os.environ.get(BUILD_DIR_ENV):
+        return os.environ[BUILD_DIR_ENV]
     base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
     return os.path.join(base, "CANinoApp", "arduino_build")
 
 
-def core_installed(text) -> bool:
-    """True if `core list --format json` lists arduino:avr as installed (TODO 8.6)."""
+def core_installed(text, platform=CORE) -> bool:
+    """True if `core list --format json` lists `platform` as installed (TODO 8.6)."""
     data = json.loads(text or "{}")
     platforms = (data.get("platforms") or []) if isinstance(data, dict) else data
     return any(
-        p.get("id") == CORE and (p.get("installed_version") or p.get("installed"))
+        p.get("id") == platform and (p.get("installed_version") or p.get("installed"))
         for p in platforms
     )
 
@@ -266,12 +274,17 @@ def start_process(proc, args):
 
 def stop_process(proc, job):
     """Kill a run and its children, and wait for it (never by image name: the
-    Arduino IDE runs arduino-cli too)."""
-    if job is not None:
-        job.close()
+    Arduino IDE runs arduino-cli too).
+
+    arduino-cli is killed first: a process ended by closing its job exits with
+    code 0 and Qt reports a NormalExit (bench, 2026-12-18) - a cancelled step
+    would look like a success. Then the job takes avr-gcc / avrdude with it.
+    """
     if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
         proc.kill()
         proc.waitForFinished(2000)
+    if job is not None:
+        job.close()
 
 
 # --- connected boards (TODO 8.16) ------------------------------------------------
@@ -460,3 +473,279 @@ class BoardWatcher(QObject):
         self._stopping = True
         self._drop_watch()
         self._drop_scan()
+
+
+# --- Verify / Compile & Flash (TODO 8.17) ------------------------------------------
+
+
+def command_text(args) -> str:
+    """An arduino-cli call as the Output pane shows it."""
+    return " ".join(["arduino-cli", *(f'"{a}"' if " " in a else a for a in args)])
+
+
+class JobRefused(Exception):
+    """A step cannot run: the board went away, ... (the message says why)."""
+
+    def __init__(self, message, short="Not flashed."):
+        super().__init__(message)
+        self.short = short
+
+
+@dataclass
+class JobResult:
+    ecu: str
+    flash: bool
+    ok: bool
+    message: str  # the whole story: Output, Flash-all summary, box tooltip
+    short: str = ""  # the ECU box line
+    cancelled: bool = False
+    port: str = None
+    seconds: float = 0.0
+    finished_at: float = 0.0  # time.time()
+
+
+@dataclass
+class _Step:
+    label: str  # "Compiling"; the Output pane and the status line
+    args: object  # a list, or a callable returning one (may raise JobRefused)
+    capture: bool = False  # stdout is data (JSON), not shown
+    after: object = None  # callable(stdout) once the step exited with 0
+
+
+class FlashJob(QObject):
+    """Verify (compile) or Compile & Flash one ECU's sketch with arduino-cli.
+
+    The steps are QProcess runs chained through `finished` in the GUI thread
+    (no worker thread, no lock): the core check (`core list`; installs the core
+    when missing), `compile --build-path <cache>`, then for a flash `upload
+    --input-dir <cache>` - what was just built, no second compile. The upload
+    port comes from `upload_port()` right before the upload: the board may have
+    been unplugged or moved during the build. arduino-cli's text is localised:
+    it is shown, never parsed; a step succeeds on exit code 0.
+    """
+
+    output = Signal(str)  # text for the Output pane
+    step_started = Signal(str)  # "Compiling", "Uploading to COM4"
+    done = Signal(object)  # JobResult, exactly once
+
+    def __init__(self, ecu, flash, upload_port=None, parent=None):
+        super().__init__(parent)
+        self.ecu = ecu
+        self.flash = flash
+        self.upload_port = upload_port  # () -> port; raises JobRefused
+        self.sketch_dir = os.path.dirname(ecu.ino_path)
+        self.build_path = os.path.join(build_dir(), build_key(ecu.ino_path, ecu.fqbn))
+        self.platform = platform_of(ecu.fqbn)
+        self.port = None
+        self.step = None  # the running _Step
+        self.cancelled = False
+        self.finished = False
+        self._proc = self._job = None
+        self._decoder = None
+        self._started = 0.0
+        self._steps = [
+            _Step(
+                "Checking the board core",
+                ["core", "list", "--format", "json"],
+                capture=True,
+                after=self._core_checked,
+            ),
+            _Step(
+                "Compiling",
+                [
+                    "compile",
+                    "--fqbn",
+                    ecu.fqbn,
+                    "--build-path",
+                    self.build_path,
+                    self.sketch_dir,
+                ],
+            ),
+        ]
+        if flash:
+            self._steps.append(_Step("Uploading", self._upload_args))
+
+    def start(self):
+        self._started = time.monotonic()
+        self._next()
+
+    def cancel(self):
+        """Kill the running step and its children; `done` says "cancelled"."""
+        if self.finished:
+            return
+        self.cancelled = True
+        step = self.step
+        self._kill()
+        if step is not None and step.label.startswith("Uploading"):
+            message = (
+                f"Cancelled during the upload to {self.port}: the board may hold a "
+                "half-written sketch. Flash it again."
+            )
+            short = "Cancelled during the upload."
+        else:
+            message = short = "Cancelled."
+        self.output.emit(f"\n{message}\n")
+        self._finish(False, message, short, cancelled=True)
+
+    # --- steps ------------------------------------------------------------------
+    def _next(self):
+        if self.cancelled or self.finished:
+            return
+        if not self._steps:
+            self._succeeded()
+            return
+        step = self.step = self._steps.pop(0)
+        try:
+            args = step.args() if callable(step.args) else step.args
+        except JobRefused as e:
+            self._refused(e)
+            return
+        self.step_started.emit(step.label)
+        self.output.emit(f"\n> {command_text(args)}\n")
+        proc = self._proc = QProcess(self)
+        if not step.capture:
+            proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+            proc.readyReadStandardOutput.connect(self._on_output)
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        proc.finished.connect(self._on_finished)
+        proc.errorOccurred.connect(self._on_error)
+        job = start_process(proc, args)
+        if self._proc is proc:
+            self._job = job
+        else:  # failed to start: already reported
+            job.close()
+
+    def _upload_args(self):
+        self.port = self.upload_port() if self.upload_port else None
+        if not self.port:
+            raise JobRefused(f"{self.ecu.name}: no board to upload to. Not flashed.")
+        self.step.label = f"Uploading to {self.port}"
+        return [
+            "upload",
+            "-p",
+            self.port,
+            "--fqbn",
+            self.ecu.fqbn,
+            "--input-dir",
+            self.build_path,
+            self.sketch_dir,
+        ]
+
+    def _core_checked(self, out):
+        try:
+            installed = core_installed(out, self.platform)
+        except ValueError as e:
+            raise JobRefused(
+                f"Unreadable arduino-cli output ({e}).",
+                "arduino-cli output unreadable.",
+            ) from e
+        if installed:
+            self.output.emit(f"{self.platform} is installed.\n")
+            return
+        self.output.emit(f"{self.platform} is not installed: installing it.\n")
+        self._steps[:0] = [
+            _Step("Updating the board index", ["core", "update-index"]),
+            _Step(f"Installing {self.platform}", ["core", "install", self.platform]),
+        ]
+
+    def _on_output(self):
+        if self._proc is not None:
+            text = self._decoder.decode(bytes(self._proc.readAllStandardOutput()))
+            if text:
+                self.output.emit(text)
+
+    def _on_error(self, error):
+        if error != QProcess.ProcessError.FailedToStart or self.cancelled:
+            return
+        why = (
+            f"Cannot start arduino-cli ({cli_command()[0]}): {self._proc.errorString()}"
+        )
+        self._kill()
+        self.output.emit(f"\n{why}\n")
+        self._finish(False, why, "arduino-cli did not start.")
+
+    def _on_finished(self, code, status):
+        proc, step = self._proc, self.step
+        if self.cancelled or self.finished or proc is None:
+            return  # cancel() reports it
+        out = ""
+        if step.capture:
+            out = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
+            err = bytes(proc.readAllStandardError()).decode("utf-8", "replace")
+            if code != 0 and err:
+                self.output.emit(err)
+        else:
+            self._on_output()
+            tail = self._decoder.decode(b"", final=True)
+            if tail:
+                self.output.emit(tail)
+        self._kill()  # over: frees it and whatever it left running
+        if status != QProcess.ExitStatus.NormalExit or code != 0:
+            self.output.emit(f"\n{step.label} failed (exit code {code}).\n")
+            self._finish(False, *self._failure(step))
+            return
+        if step.after is not None:
+            try:
+                step.after(out)
+            except JobRefused as e:
+                self._refused(e)
+                return
+        self._next()
+
+    def _refused(self, e):
+        self.output.emit(f"\n{e}\n")
+        self._finish(False, str(e), getattr(e, "short", "Not run."))
+
+    def _failure(self, step):
+        """(message, short) of a step that exited with an error."""
+        if step.label == "Compiling":
+            return "Compile failed - see Output.", "Compile failed."
+        if step.label.startswith("Uploading"):
+            return (
+                f"Upload to {self.port} failed - see Output. Is the port open in "
+                "a Serial Monitor (Arduino IDE)?",
+                f"Upload to {self.port} failed.",
+            )
+        if step.label.startswith(("Installing", "Updating")):
+            return (
+                f"{step.label} failed - see Output (it needs the internet).",
+                f"{step.label} failed.",
+            )
+        return f"{step.label} failed - see Output.", f"{step.label} failed."
+
+    def _succeeded(self):
+        seconds = time.monotonic() - self._started
+        if self.flash:
+            message = f"Flashed to {self.port} ({seconds:.0f} s)."
+            short = f"Flashed to {self.port}."
+        else:
+            message = f"Compiled ({seconds:.0f} s)."
+            short = "Compiled."
+        self.output.emit(f"\n{message}\n")
+        self._finish(True, message, short)
+
+    def _finish(self, ok, message, short, cancelled=False):
+        if self.finished:
+            return
+        self.finished = True
+        self.step = None
+        self.done.emit(
+            JobResult(
+                ecu=self.ecu.name,
+                flash=self.flash,
+                ok=ok,
+                message=message,
+                short=short,
+                cancelled=cancelled,
+                port=self.port,
+                seconds=time.monotonic() - self._started,
+                finished_at=time.time(),
+            )
+        )
+
+    def _kill(self):
+        proc, job = self._proc, self._job
+        self._proc = self._job = None
+        stop_process(proc, job)
+        if proc is not None:
+            proc.deleteLater()

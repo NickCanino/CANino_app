@@ -12,9 +12,14 @@ variable (every key optional):
       "watch_exit": false,           then kept running until killed (true: exit 0)
       "core_installed": true,        `core list --format json`
       "steps": {                     compile / upload / core update-index / core install
-        "compile": {"code": 0, "out": "text", "sleep": 0.0}
+        "compile": {"code": 0, "out": "text", "sleep": 0.0},
+        "upload COM8": {...}         upload to one port (else "upload")
       }
     }
+
+`compile` (exit 0) writes <build-path>/<sketch>.ino.hex; `upload` fails (exit 1)
+without that file in --input-dir, like the real one: a flash must upload what
+its compile built.
 
 `sketch new` behaves like arduino-cli 1.3.0 (checked 2026-12-17): it refuses
 invalid names and an existing <name>.ino (exit 1) and writes the clean sketch.
@@ -89,6 +94,12 @@ def sketch_new(path):
     return 0
 
 
+def hex_file(folder, argv):
+    """<folder>/<sketch name>.ino.hex; the sketch folder is the last argument."""
+    name = os.path.basename(os.path.normpath(argv[-1]))
+    return os.path.join(folder, name + ".ino.hex")
+
+
 def step(scenario, name):
     spec = (scenario.get("steps") or {}).get(name) or {}
     for line in str(spec.get("out", f"{name} ok\n")).splitlines(keepends=True):
@@ -125,8 +136,25 @@ def main(argv):
         return 0
     if words[:2] == ["sketch", "new"] and len(words) == 3:
         return sketch_new(words[2])
-    if words[:1] in (["compile"], ["upload"]):
-        return step(scenario, words[0])
+    if words[:1] == ["compile"]:
+        code = step(scenario, "compile")
+        if code == 0 and "--build-path" in argv:
+            build = argv[argv.index("--build-path") + 1]
+            os.makedirs(build, exist_ok=True)
+            with open(hex_file(build, argv), "w", encoding="utf-8") as f:
+                f.write(":00000001FF\n")
+        return code
+    if words[:1] == ["upload"]:
+        if "--input-dir" in argv:
+            hex_path = hex_file(argv[argv.index("--input-dir") + 1], argv)
+            if not os.path.isfile(hex_path):
+                say(f"Error: {hex_path} not found\n", sys.stderr)
+                return 1
+        port = argv[argv.index("-p") + 1] if "-p" in argv else ""
+        steps = scenario.get("steps") or {}
+        return step(
+            scenario, f"upload {port}" if f"upload {port}" in steps else "upload"
+        )
     if words[:2] in (["core", "update-index"], ["core", "install"]):
         return step(scenario, " ".join(words[:2]))
     say(f"fake arduino-cli: unknown command {argv}\n", sys.stderr)

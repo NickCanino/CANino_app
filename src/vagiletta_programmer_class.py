@@ -29,13 +29,19 @@ The connected boards come from a BoardWatcher (`arduino-cli board list
 --watch`) that runs while the window is open (TODO 8.16). An ECU keeps its
 board while it is unplugged; a board with a serial number is found again on
 any port, and one board belongs to one ECU.
+
+Verify / Compile & Flash act on the target ECU, the box last clicked or used
+(or the ECU whose board was just plugged in); Flash all connected flashes
+every ready ECU in turn (TODO 8.17 / 8.19). One job at a time, a FlashJob;
+its ECUs cannot be edited while it runs.
 """
 
 import os
+import time
 from dataclasses import replace
 
 from PySide6.QtCore import QStandardPaths, Qt, QTimer
-from PySide6.QtGui import QIcon, QImage, QPixmap
+from PySide6.QtGui import QFontDatabase, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -49,6 +55,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -76,12 +84,15 @@ from src.vagiletta_model import (
     check_sketch,
     ecu_state,
     ecus_on,
+    flash_batch,
+    flash_problem,
     holder,
     next_ecu_name,
     resolve,
     short_serial,
     sketch_path,
     valid_sketch_name,
+    verify_problem,
     visible_boards,
 )
 
@@ -112,6 +123,12 @@ SHOW_UNIDENTIFIED_SETTING = "vagiletta/show_unidentified"
 SETTLE_MS = 3000  # no port reported by then: there is none
 BOARD_COLS = ("Port", "Board", "Serial number", "ECU")
 BOARD_ROWS_SHOWN = 4
+BOX_STYLE = "#EcuBox { border: 2px solid #2196F3; border-radius: 8px; }"
+TARGET_STYLE = "#EcuBox { border: 4px solid #ff9800; border-radius: 8px; }"
+RUNNING_COLOUR = "#1565c0"
+CANCELLED_COLOUR = "#ef6c00"
+OUTPUT_MAX_LINES = 20000
+NO_TARGET = "Click an ECU box to make it the target."
 UNIDENTIFIED_TIP = (
     "Also list the serial ports where no board was recognised: Uno clones\n"
     "with a CH340 chip, but also Bluetooth and other COM ports. A board\n"
@@ -158,7 +175,9 @@ class EcuBox(QFrame):
         self.name = name
         self.setObjectName("EcuBox")
         self.setFixedWidth(BOX_WIDTH)
-        self.setStyleSheet("#EcuBox { border: 2px solid #2196F3; border-radius: 8px; }")
+        self.setStyleSheet(BOX_STYLE)
+        self.targeted = False
+        self.locked = False
         layout = QVBoxLayout(self)
 
         header = QHBoxLayout()
@@ -220,6 +239,13 @@ class EcuBox(QFrame):
         self.lbl_state.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.lbl_state)
 
+        # This session's last Verify / Flash of this ECU (not saved)
+        self.lbl_result = QLabel()
+        self.lbl_result.setWordWrap(True)
+        self.lbl_result.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_result.hide()
+        layout.addWidget(self.lbl_result)
+
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._context_menu)
         self.ecu = None
@@ -227,16 +253,52 @@ class EcuBox(QFrame):
     def menu(self):
         """The right-click menu (also what the tests drive)."""
         menu = QMenu(self)
-        vag, name = self.vag, self.name
-        menu.addAction("Link INO...", lambda: vag.link_ino(name))
-        menu.addAction("New INO...", lambda: vag.new_ino(name))
+        vag, name, free = self.vag, self.name, not self.locked
+        menu.addAction("Link INO...", lambda: vag.link_ino(name)).setEnabled(free)
+        menu.addAction("New INO...", lambda: vag.new_ino(name)).setEnabled(free)
         act_open = menu.addAction("Open in Arduino IDE", lambda: vag.open_ino(name))
         act_open.setEnabled(self.btn_open.isEnabled())
         act_unlink = menu.addAction("Unlink sketch", lambda: vag.unlink_ino(name))
-        act_unlink.setEnabled(bool(self.ecu and self.ecu.ino_path))
+        act_unlink.setEnabled(free and bool(self.ecu and self.ecu.ino_path))
         menu.addSeparator()
-        menu.addAction(f"Remove {name}", lambda: vag.remove_ecu(name))
+        menu.addAction(f"Remove {name}", lambda: vag.remove_ecu(name)).setEnabled(free)
         return menu
+
+    def mousePressEvent(self, event):
+        """A click anywhere on the box (labels pass it on) makes it the target."""
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.vag.set_target(self.name)
+        super().mousePressEvent(event)
+
+    def set_targeted(self, on):
+        if on != self.targeted:
+            self.targeted = on
+            self.setStyleSheet(TARGET_STYLE if on else BOX_STYLE)
+
+    def set_locked(self, locked):
+        """A job runs on this ECU: its sketch and board must not change."""
+        self.locked = locked
+        for widget in (self.btn_link, self.btn_new, self.btn_remove, self.cb_board):
+            widget.setEnabled(not locked)
+
+    def show_result(self, result, running=None):
+        """`running`: the step of the job on this ECU; else the last result."""
+        if running:
+            text, colour, tip = f"{running}...", RUNNING_COLOUR, ""
+        elif result is not None:
+            when = time.strftime("%H:%M", time.localtime(result.finished_at))
+            text, tip = f"{when} {result.short}", result.message
+            if result.ok:
+                colour = OK_COLOUR
+            else:
+                colour = CANCELLED_COLOUR if result.cancelled else BAD_COLOUR
+        else:
+            self.lbl_result.hide()
+            return
+        self.lbl_result.setText(text)
+        self.lbl_result.setToolTip(tip)
+        self.lbl_result.setStyleSheet(f"color: {colour}; font-weight: bold;")
+        self.lbl_result.show()
 
     def _context_menu(self, pos):
         self.menu().exec(self.mapToGlobal(pos))
@@ -338,6 +400,15 @@ class VagilettaWindow(QWidget):
         self.mw = mw
         self.boxes = {}  # ECU name -> EcuBox
         self.settled = False  # the first ports came in, or SETTLE_MS went by
+        self.target = None  # the ECU name Verify / Compile & Flash act on
+        self.job = None  # the running FlashJob
+        self.job_step = ""
+        self.job_started = 0.0
+        self.queue = []  # (name, flash) still to run in this batch
+        self.locked = set()  # ECU names of the running batch: not editable
+        self.results = {}  # ECU name -> JobResult, this session only
+        self.batch_results = None  # list during Flash all connected
+        self.batch_skipped = []
         self.setWindowTitle(TITLE)
         self.setWindowIcon(QIcon(APP_LOGO_PATH))
 
@@ -383,8 +454,9 @@ class VagilettaWindow(QWidget):
         canvas_layout.addStretch(1)
         self.scroll.setWidget(canvas)
         layout.addWidget(self.scroll, 1)
+        layout.addWidget(self._build_job_panel())
 
-        self.resize(COLUMNS * (BOX_WIDTH + 12) + 60, 760)
+        self.resize(COLUMNS * (BOX_WIDTH + 12) + 60, 820)
         self._update_ide_tooltip()
 
         self.watcher = arduino_cli.BoardWatcher(self)
@@ -441,6 +513,72 @@ class VagilettaWindow(QWidget):
         row.addLayout(side)
         return box
 
+    def _build_job_panel(self):
+        box = QGroupBox("Build and flash")
+        column = QVBoxLayout(box)
+        self.lbl_target = QLabel()
+        self.lbl_target.setTextFormat(Qt.TextFormat.PlainText)
+        column.addWidget(self.lbl_target)
+
+        row = QHBoxLayout()
+        style = self.style()
+        self.btn_verify = QPushButton("Verify")
+        self.btn_verify.setIcon(
+            style.standardIcon(QStyle.StandardPixmap.SP_DialogApplyButton)
+        )
+        self.btn_verify.clicked.connect(self.verify)
+        self.btn_flash = QPushButton("Compile && Flash")
+        self.btn_flash.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_ArrowRight))
+        self.btn_flash.clicked.connect(self.flash)
+        self.btn_flash_all = QPushButton("Flash all connected")
+        self.btn_flash_all.setIcon(
+            style.standardIcon(QStyle.StandardPixmap.SP_MediaSeekForward)
+        )
+        self.btn_flash_all.clicked.connect(self.flash_all)
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setIcon(
+            style.standardIcon(QStyle.StandardPixmap.SP_DialogCancelButton)
+        )
+        self.btn_cancel.setToolTip("Stop the running job (and the rest of the batch).")
+        self.btn_cancel.clicked.connect(self.cancel_job)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)  # busy: arduino-cli gives no progress
+        self.progress.setMaximumWidth(120)
+        self.progress.hide()
+        self.lbl_job = QLabel()
+        self.btn_output = QToolButton()
+        self.btn_output.setText("Output")
+        self.btn_output.setCheckable(True)
+        self.btn_output.setToolTip("arduino-cli's output of the last job.")
+        for widget in (
+            self.btn_verify,
+            self.btn_flash,
+            self.btn_flash_all,
+            self.btn_cancel,
+            self.progress,
+            self.lbl_job,
+        ):
+            row.addWidget(widget)
+        row.addStretch(1)
+        row.addWidget(self.btn_output)
+        column.addLayout(row)
+
+        self.txt_output = QPlainTextEdit()
+        self.txt_output.setReadOnly(True)
+        self.txt_output.setMaximumBlockCount(OUTPUT_MAX_LINES)
+        self.txt_output.setFont(
+            QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        )
+        self.txt_output.setMinimumHeight(170)
+        self.txt_output.hide()
+        self.btn_output.toggled.connect(self._show_output)
+        column.addWidget(self.txt_output)
+
+        self.job_timer = QTimer(self)
+        self.job_timer.setInterval(1000)
+        self.job_timer.timeout.connect(self._tick)
+        return box
+
     # --- view -----------------------------------------------------------------
     @property
     def ecus(self):
@@ -469,13 +607,25 @@ class VagilettaWindow(QWidget):
                 box.deleteLater()
         for box in self.boxes.values():
             self.grid.removeWidget(box)
+        if self.target not in names:
+            self.target = None
+        for name in list(self.results):
+            if name not in names:
+                del self.results[name]
         boards, listed = self.boards, self.listed_boards()
+        running = self.job.ecu.name if self.job is not None else None
         for i, ecu in enumerate(self.ecus):
             box = self.boxes.get(ecu.name)
             if box is None:
                 box = self.boxes[ecu.name] = EcuBox(self, ecu.name)
             self.grid.addWidget(box, i // COLUMNS, i % COLUMNS)
             box.show_ecu(ecu, boards, listed)
+            box.set_targeted(ecu.name == self.target)
+            box.set_locked(ecu.name in self.locked)
+            box.show_result(
+                self.results.get(ecu.name),
+                self.job_step if ecu.name == running else None,
+            )
         count = len(self.ecus)
         self.lbl_count.setText(f"{count} / {MAX_ECUS}")
         self.btn_add.setEnabled(count < MAX_ECUS)
@@ -486,6 +636,7 @@ class VagilettaWindow(QWidget):
         )
         self.lbl_empty.setVisible(count == 0)
         self._show_boards(listed)
+        self._update_actions()
 
     def _show_boards(self, listed):
         table = self.tbl_boards
@@ -537,6 +688,7 @@ class VagilettaWindow(QWidget):
         if self.boards:
             self.settled = True
         self._follow_ports()
+        self._target_plugged(changes.added)
         self.refresh()
         if changes.errors:
             self.lbl_boards.setToolTip("\n".join(changes.errors))
@@ -554,6 +706,18 @@ class VagilettaWindow(QWidget):
         if any(a is not b for a, b in zip(moved, self.ecus)):
             self.mw.set_ecus(moved)
 
+    def _target_plugged(self, added):
+        """Plugging in an ECU's board makes that ECU the target: plug ECU-C's
+        board, press Compile & Flash. Several at once (the window opening):
+        only if there is no target yet, the first A to Z. Never during a job."""
+        if self.busy:
+            return
+        owners = sorted({e.name for board in added for e in ecus_on(board, self.ecus)})
+        if len(added) == 1 and owners:
+            self.target = owners[0]
+        elif owners and self.target is None:
+            self.target = owners[0]
+
     def refresh_boards(self):
         self.watcher.refresh()
         self.refresh()
@@ -564,8 +728,10 @@ class VagilettaWindow(QWidget):
 
     def pick_board(self, name, data):
         """The user's pick in ECU `name`'s combo: a ConnectedBoard, or None."""
-        ecu = self.find(name)
-        if ecu is None or isinstance(data, BoardRef):
+        ecu = self._editable(name)
+        if ecu is None:
+            return
+        if isinstance(data, BoardRef):
             return  # the ECU's own unplugged board: nothing changes
         if data is None:
             if ecu.board is not None:
@@ -579,8 +745,258 @@ class VagilettaWindow(QWidget):
             self._update(name, board=ref)
 
     def closeEvent(self, event):
+        if not self.confirm_stop():
+            event.ignore()
+            return
         self.watcher.stop()
         super().closeEvent(event)
+
+    # --- target and jobs (TODO 8.17 / 8.19) ---------------------------------------
+    @property
+    def busy(self) -> bool:
+        return self.job is not None
+
+    def set_target(self, name):
+        if name == self.target or (name is not None and self.find(name) is None):
+            return
+        self.target = name
+        for box_name, box in self.boxes.items():
+            box.set_targeted(box_name == name)
+        self._update_actions()
+
+    def _target_text(self, ecu):
+        if ecu is None:
+            return f"Target: none. {NO_TARGET}"
+        sketch = os.path.basename(ecu.ino_path) if ecu.ino_path else "no sketch"
+        board = resolve(ecu.board, self.boards)
+        if board is not None:
+            where = f"{board.port} ({board.name or 'unidentified'}"
+            where += f", SN {short_serial(board.serial)})" if board.unique else ")"
+        elif ecu.board is not None:
+            where = f"{ecu.board.label()} (not connected)"
+        else:
+            where = "no board"
+        return f"Target: {ecu.name} - {sketch} -> {where}"
+
+    def _update_actions(self):
+        """Buttons on or off, and their tooltips say why not."""
+        ecu = self.find(self.target) if self.target else None
+        self.lbl_target.setText(self._target_text(ecu))
+        busy = self.busy
+        self.btn_cancel.setEnabled(busy)
+        batch, _skipped = flash_batch(self.ecus, self.boards)
+        if busy:
+            for btn in (self.btn_verify, self.btn_flash, self.btn_flash_all):
+                btn.setEnabled(False)
+                btn.setToolTip("A job is running.")
+            return
+        if ecu is None:
+            for btn in (self.btn_verify, self.btn_flash):
+                btn.setEnabled(False)
+                btn.setToolTip(NO_TARGET)
+        else:
+            sketch = os.path.basename(ecu.ino_path or "")
+            problem = verify_problem(ecu)
+            self.btn_verify.setEnabled(problem is None)
+            self.btn_verify.setToolTip(
+                f"{ecu.name}: {problem}"
+                if problem
+                else f"Compile {sketch} for {ecu.name}, without flashing."
+            )
+            problem = flash_problem(ecu, self.boards)
+            self.btn_flash.setEnabled(problem is None)
+            board = resolve(ecu.board, self.boards)
+            self.btn_flash.setToolTip(
+                f"{ecu.name}: {problem}"
+                if problem
+                else f"Compile {sketch} and flash it to {ecu.name}'s board on "
+                f"{board.port}."
+            )
+        self.btn_flash_all.setEnabled(bool(batch))
+        self.btn_flash_all.setToolTip(
+            "Compile and flash, one after the other:\n"
+            + "\n".join(f"{e.name} -> {b.port}" for e, b in batch)
+            if batch
+            else "No ECU is ready: each needs a good sketch and its board connected."
+        )
+
+    def verify(self):
+        ecu = self.find(self.target) if self.target else None
+        if ecu is None or self.busy or verify_problem(ecu):
+            return
+        self._run([(ecu.name, False)])
+
+    def flash(self):
+        ecu = self.find(self.target) if self.target else None
+        if ecu is None or self.busy or flash_problem(ecu, self.boards):
+            return
+        board = resolve(ecu.board, self.boards)
+        if not board.unique and not self._confirm_port_only([(ecu, board)]):
+            return
+        self._run([(ecu.name, True)])
+
+    def flash_all(self):
+        if self.busy:
+            return
+        batch, skipped = flash_batch(self.ecus, self.boards)
+        if not batch:
+            return
+        port_only = [(e, b) for e, b in batch if not b.unique]
+        if port_only and not self._confirm_port_only(port_only):
+            return
+        self._run([(e.name, True) for e, _ in batch], batch=True, skipped=skipped)
+
+    def _confirm_port_only(self, items):
+        lines = "\n".join(
+            f"{e.name} -> the board on {b.port} ({os.path.basename(e.ino_path)})"
+            for e, b in items
+        )
+        answer = QMessageBox.question(
+            self,
+            TITLE,
+            f"Flash\n{lines}\n\nThese boards have no serial number: CANino "
+            "cannot tell them from another board plugged into the same USB "
+            "socket. Flash them?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _run(self, items, batch=False, skipped=()):
+        self.queue = list(items)
+        self.locked = {name for name, _ in items}
+        self.batch_results = [] if batch else None
+        self.batch_skipped = list(skipped)
+        self.txt_output.clear()
+        self._next_job()
+
+    def _next_job(self):
+        while self.queue:
+            name, flash = self.queue.pop(0)
+            ecu = self.find(name)
+            if ecu is None:
+                continue
+            job = self.job = arduino_cli.FlashJob(
+                ecu, flash, upload_port=lambda n=name: self._upload_port(n), parent=self
+            )
+            job.output.connect(self._append_output)
+            job.step_started.connect(self._job_step)
+            job.done.connect(self._job_done)
+            what = "Compile & Flash" if flash else "Verify"
+            self._append_output(
+                f"=== {name}: {what} {ecu.ino_path} "
+                f"({time.strftime('%H:%M:%S')}) ===\n"
+            )
+            self.job_step = "Starting"
+            self.job_started = time.monotonic()
+            self.job_timer.start()
+            self.progress.show()
+            self.refresh()
+            job.start()
+            return
+        self._all_done()
+
+    def _upload_port(self, name):
+        """Right before the upload: where the ECU's board is now."""
+        ecu = self.find(name)
+        if ecu is None:
+            raise arduino_cli.JobRefused(f"{name} was removed. Not flashed.")
+        state, text, board = ecu_state(ecu, self.boards)
+        if state is not EcuState.READY:
+            raise arduino_cli.JobRefused(
+                f"{name}: {text} Not flashed.", "Not flashed: board gone."
+            )
+        return board.port
+
+    def _job_step(self, label):
+        self.job_step = label
+        self._tick()
+        if self.job is not None:
+            box = self.boxes.get(self.job.ecu.name)
+            if box is not None:
+                box.show_result(None, label)
+
+    def _tick(self):
+        if self.job is not None:
+            seconds = int(time.monotonic() - self.job_started)
+            self.lbl_job.setText(f"{self.job.ecu.name}: {self.job_step}... {seconds} s")
+
+    def _show_output(self, on):
+        self.txt_output.setVisible(on)
+        if on:  # opened after a failure: the reason is at the end
+            QTimer.singleShot(0, self, self._output_to_end)
+
+    def _output_to_end(self):
+        bar = self.txt_output.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _append_output(self, text):
+        """At the end of the text; the view follows unless the user scrolled up."""
+        bar = self.txt_output.verticalScrollBar()
+        follow = bar.value() >= bar.maximum() - 2
+        cursor = self.txt_output.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        cursor.insertText(text)
+        if follow:
+            bar.setValue(bar.maximum())
+
+    def _job_done(self, result):
+        job, self.job = self.job, None
+        if job is not None:
+            job.deleteLater()
+        self.job_timer.stop()
+        self.results[result.ecu] = result
+        self.locked.discard(result.ecu)
+        self.lbl_job.setText(f"{result.ecu}: {result.short}")
+        self.lbl_job.setToolTip(result.message)
+        if self.batch_results is not None:
+            self.batch_results.append(result)
+        if not result.ok and not result.cancelled:
+            self.btn_output.setChecked(True)  # the reason is in there
+        if result.cancelled:
+            self.queue.clear()
+        self._next_job()
+
+    def _all_done(self):
+        self.job = None
+        self.job_timer.stop()
+        self.progress.hide()
+        self.locked.clear()
+        self.refresh()
+        results, self.batch_results = self.batch_results, None
+        if results is None:
+            return
+        flashed = sum(r.ok for r in results)
+        lines = [f"{r.ecu}: {r.message}" for r in results]
+        lines += [f"{e.name}: not flashed - {why}" for e, why in self.batch_skipped]
+        summary = (
+            f"Flash all connected: {flashed} of {len(results)} flashed.\n\n"
+            + "\n".join(lines)
+        )
+        if flashed == len(results):
+            QMessageBox.information(self, TITLE, summary)
+        else:
+            QMessageBox.warning(self, TITLE, summary)
+
+    def cancel_job(self):
+        if self.job is not None:
+            self.queue.clear()
+            self.job.cancel()
+
+    def confirm_stop(self) -> bool:
+        """Before closing the window, or Load / New workspace: a running job is
+        stopped only if the user agrees. True = go on."""
+        if not self.busy:
+            return True
+        answer = QMessageBox.question(
+            self,
+            TITLE,
+            f"{self.job.ecu.name}: {self.job_step} is running. Stop it?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        self.cancel_job()
+        return True
 
     def _update_ide_tooltip(self):
         ide = arduino_cli.find_arduino_ide(arduino_cli.saved_ide())
@@ -606,6 +1022,7 @@ class VagilettaWindow(QWidget):
         if name is None:
             return
         self._commit(self.ecus + [Ecu(name)])
+        self.set_target(name)
         # The layout places the new box at the next event loop pass. `self` as
         # the context: closed before that, Qt drops the call (else it ran on a
         # deleted window - RuntimeError, found by test_closing_keeps_the_ecus)
@@ -616,8 +1033,16 @@ class VagilettaWindow(QWidget):
         if box is not None:
             self.scroll.ensureWidgetVisible(box)
 
-    def remove_ecu(self, name):
+    def _editable(self, name):
+        """The ECU, made the target; None if it is gone or a job holds it."""
         ecu = self.find(name)
+        if ecu is None or name in self.locked:
+            return None
+        self.set_target(name)
+        return ecu
+
+    def remove_ecu(self, name):
+        ecu = self._editable(name)
         if ecu is None:
             return
         if ecu.ino_path or ecu.board:
@@ -633,7 +1058,7 @@ class VagilettaWindow(QWidget):
         self._commit([e for e in self.ecus if e.name != name])
 
     def unlink_ino(self, name):
-        if self.find(name) is not None:
+        if self._editable(name) is not None:
             self._update(name, ino_path=None)
 
     # --- sketches -------------------------------------------------------------
@@ -659,7 +1084,7 @@ class VagilettaWindow(QWidget):
         )
 
     def link_ino(self, name):
-        ecu = self.find(name)
+        ecu = self._editable(name)
         if ecu is None:
             return
         start = os.path.dirname(ecu.ino_path) if ecu.ino_path else self.start_dir()
@@ -684,7 +1109,7 @@ class VagilettaWindow(QWidget):
         sketch name (default: the ECU's). <folder>/<name>/<name>.ino is written
         by CANino itself, byte for byte what `arduino-cli sketch new` writes.
         """
-        if self.find(name) is None:
+        if self._editable(name) is None:
             return
         path, _ = QFileDialog.getSaveFileName(
             self,
@@ -739,9 +1164,10 @@ class VagilettaWindow(QWidget):
         self._open(target)
 
     def open_ino(self, name):
-        ecu = self.find(name)
+        ecu = self.find(name)  # opening never changes the ECU: allowed during a job
         if ecu is None:
             return
+        self.set_target(name)
         problem = check_sketch(ecu.ino_path)
         if problem:
             QMessageBox.warning(self, TITLE, problem)

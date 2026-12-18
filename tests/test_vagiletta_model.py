@@ -27,12 +27,16 @@ from src.vagiletta_model import (
     WatchParser,
     assignable,
     board_from_entry,
+    build_key,
     check_sketch,
     ecu_state,
     ecus_on,
+    flash_batch,
+    flash_problem,
     holder,
     next_ecu_name,
     parse_board_list,
+    platform_of,
     port_key,
     ready_ecus,
     resolve,
@@ -41,6 +45,7 @@ from src.vagiletta_model import (
     sketch_issue,
     sketch_path,
     valid_sketch_name,
+    verify_problem,
     visible_boards,
 )
 
@@ -457,6 +462,73 @@ class EcuJsonTests(unittest.TestCase):
             data, {"name": "ECU-A", "ino": None, "fqbn": UNO_FQBN, "board": None}
         )
         self.assertEqual(Ecu.from_json(data, lambda p: p), Ecu("ECU-A"))
+
+
+class FlashRuleTests(unittest.TestCase):
+    """8.17 / 8.19: what Verify, Compile & Flash and Flash all may run on."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def ecu(self, name, board=None, sketch=True):
+        ino = make_sketch(self.root, name) if sketch else None
+        return Ecu(name, ino_path=ino, board=board)
+
+    def test_build_key_per_sketch_and_board_type(self):
+        ino = make_sketch(self.root, "Engine")
+        key = build_key(ino, UNO_FQBN)
+        self.assertEqual(key, build_key(ino, UNO_FQBN))
+        self.assertEqual(len(key), 16)
+        self.assertNotEqual(key, build_key(ino, "arduino:avr:mega"))
+        self.assertNotEqual(key, build_key(make_sketch(self.root, "Gear"), UNO_FQBN))
+        # Windows paths ignore case: one cache for one file
+        self.assertEqual(key, build_key(ino.upper(), UNO_FQBN))
+        self.assertEqual(platform_of(UNO_FQBN), "arduino:avr")
+
+    def test_verify_needs_a_sketch_flash_also_the_board(self):
+        ecu = self.ecu("ECU-A")
+        self.assertIsNone(verify_problem(ecu))
+        self.assertEqual(flash_problem(ecu, [UNO]), "No board assigned.")
+        ecu.board = UNO.ref()
+        self.assertIsNone(flash_problem(ecu, [UNO]))
+        self.assertIn("not connected", flash_problem(ecu, []))
+        self.assertEqual(verify_problem(Ecu("ECU-B")), "No sketch linked.")
+
+    def test_flash_batch_a_to_z_with_reasons(self):
+        ecus = [
+            self.ecu("ECU-C", UNO2.ref()),
+            self.ecu("ECU-A", UNO.ref()),
+            self.ecu("ECU-B", BoardRef(serial="1234567890ABCDEF")),
+            self.ecu("ECU-D", sketch=False),
+        ]
+        batch, skipped = flash_batch(ecus, [UNO, UNO2])
+        self.assertEqual(
+            [(e.name, b.port) for e, b in batch], [("ECU-A", "COM7"), ("ECU-C", "COM8")]
+        )
+        self.assertEqual(
+            [(e.name, why) for e, why in skipped],
+            [
+                ("ECU-B", "Arduino SN …ABCDEF: not connected."),
+                ("ECU-D", "No sketch linked."),
+            ],
+        )
+
+    def test_flash_batch_skips_ecus_sharing_a_port_only_board(self):
+        """Two clones used in one USB socket: which sketch is meant is unknown."""
+        port_only = CLONE.ref()
+        ecus = [
+            self.ecu("ECU-A", port_only),
+            self.ecu("ECU-B", port_only),
+            self.ecu("ECU-C", UNO.ref()),
+        ]
+        batch, skipped = flash_batch(ecus, [CLONE, UNO])
+        self.assertEqual([e.name for e, _ in batch], ["ECU-C"])
+        self.assertEqual([e.name for e, _ in skipped], ["ECU-A", "ECU-B"])
+        self.assertIn("COM9 is also the board of ECU-B", skipped[0][1])
 
 
 class FakeCliTests(unittest.TestCase):
